@@ -37,8 +37,13 @@ DOMAINS = {
 CROP_BBOX = (-14.0, 30.0, 50.0, 68.0)
 
 # ECMWF ile birebir aynı 10 günlük zaman ızgarası (53 adım)
-STATION_STEPS = list(range(0, 73, 3)) + list(range(78, 241, 6))
-MAP_STEPS = {0, 6, 12, 18, 24, 30, 36, 42, 48, 54, 60, 66, 72, 84, 96, 108, 120, 144, 168, 192, 216, 240}
+STATION_STEPS = list(range(0, 121, 1)) + list(range(123, 385, 3))  # 209 adım (16 gün)
+MAP_STEPS = (
+    set(range(0, 49, 3))
+    | set(range(54, 121, 6))
+    | set(range(132, 241, 12))
+    | set(range(264, 385, 24))
+)
 
 PL_LEVELS = (925, 850, 700, 500)
 _THREAD_LOCAL = threading.local()
@@ -81,7 +86,7 @@ def _http_get_with_fallback(mirrors: list[tuple[str, str]], rel_path: str, heade
 
 
 def detect_latest_completed_run() -> tuple[list[tuple[str, str]], datetime]:
-    """Son 48 saatin 00/06/12/18Z run'ları içinde +240h (.idx) tamamlanmış en yenisini bulur."""
+    """Son 48 saatin 00/06/12/18Z run'ları içinde +384h (.idx) tamamlanmış en yenisini bulur."""
     now = datetime.now(timezone.utc)
     base_hour = (now.hour // 6) * 6
     latest_candidate = now.replace(hour=base_hour, minute=0, second=0, microsecond=0)
@@ -90,7 +95,7 @@ def detect_latest_completed_run() -> tuple[list[tuple[str, str]], datetime]:
     sess = _get_session()
     for name, base in MIRRORS:
         for run_dt in candidates:
-            url = f"{base}/{_rel_path(run_dt, 240, idx=True)}"
+            url = f"{base}/{_rel_path(run_dt, 384, idx=True)}"
             try:
                 r = sess.head(url, timeout=15)
                 if r.status_code == 200:
@@ -282,7 +287,7 @@ def main():
     map_upload_queue: list[tuple[str, str, str, int]] = []
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        batch_size = 6
+        batch_size = 8
         for start in range(0, n_steps, batch_size):
             batch_indices = list(range(start, min(start + batch_size, n_steps)))
             with ThreadPoolExecutor(max_workers=batch_size) as pool:
