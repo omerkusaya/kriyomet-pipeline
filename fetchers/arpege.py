@@ -1,0 +1,452 @@
+import os
+import tempfile
+import time
+from datetime import datetime, timedelta, timezone
+
+import eccodes
+import numpy as np
+import requests
+from scipy.interpolate import RegularGridInterpolator
+
+from core.r2 import upload_files_parallel, upload_json
+from core.render import (
+    RegularLatLonRegridder,
+    colorize_to_webp,
+    export_contours_geojson,
+)
+from core.stations import (
+    RegularGridStationSampler,
+    build_station_catalog,
+    upload_station_outputs,
+)
+
+# Météo-France OVH Açık Veri Deposu (Etalab Open Licence v2.0 — anahtarsız HTTPS)
+BASE_URLS = [
+    "https://meteofrance-pnt.s3.rbx.io.cloud.ovh.net/pnt",
+    "https://object.data.gouv.fr/meteofrance-pnt/pnt",
+]
+
+DOMAINS = {
+    "tr": {"bbox": [25.0, 35.0, 46.0, 43.0], "width": 1050, "height": 520},
+    "eu": {"bbox": [-12.0, 32.0, 48.0, 66.0], "width": 1200, "height": 960},
+}
+
+# Hedef birleşik 0.1° ızgara: Batı/Orta TR & EU = EURAT01 (0.1°), 42°E doğusu = GLOB025 (0.25°)
+TARGET_LATS = np.round(np.arange(30.0, 68.01, 0.1), 2)
+TARGET_LONS = np.round(np.arange(-14.0, 50.01, 0.1), 2)
+WEST_MASK = TARGET_LONS <= 42.0
+EAST_MASK = ~WEST_MASK
+
+# 0-72s: 3 saatlik | 78-102s: 6 saatlik (toplam 30 adım = 4.25 gün)
+STATION_STEPS = list(range(0, 73, 3)) + list(range(78, 103, 6))
+WANT_STEPS_SET = set(STATION_STEPS)
+MAP_STEPS = {0, 6, 12, 18, 24, 30, 36, 42, 48, 54, 60, 66, 72, 84, 96, 102}
+PL_LEVELS = {925, 850, 700, 500}
+
+WINDOWS_01 = ["000H012H", "013H024H", "025H036H", "037H048H", "049H060H", "061H072H", "073H084H", "085H096H", "097H102H"]
+WINDOWS_025 = ["000H024H", "025H048H", "049H072H", "073H102H"]
+
+SESSION = requests.Session()
+SESSION.headers.update({"User-Agent": "Kriyomet-Pipeline/2.0 (Meteo-France Open Data)"})
+
+
+def _pkg_url(base: str, run_iso: str, res_code: str, pkg: str, win: str) -> str:
+    return f"{base}/{run_iso}/arpege/{res_code}/{pkg}/arpege__{res_code}__{pkg}__{win}__{run_iso}.grib2"
+
+
+def detect_latest_completed_run() -> tuple[str, datetime, str]:
+    now = datetime.now(timezone.utc)
+    base_hour = (now.hour // 6) * 6
+    latest_candidate = now.replace(hour=base_hour, minute=0, second=0, microsecond=0)
+    candidates = [latest_candidate - timedelta(hours=6 * i) for i in range(8)]
+
+    for base in BASE_URLS:
+        for run_dt in candidates:
+            run_iso = run_dt.strftime("%Y-%m-%dT%H:00:00Z")
+            probe_01 = _pkg_url(base, run_iso, "01", "SP1", "097H102H")
+            probe_25 = _pkg_url(base, run_iso, "025", "SP1", "073H102H")
+            try:
+                r1 = SESSION.head(probe_01, timeout=15, allow_redirects=True)
+                r2 = SESSION.head(probe_25, timeout=15, allow_redirects=True)
+                if r1.status_code == 200 and r2.status_code == 200:
+                    run_id = run_dt.strftime("%Y%m%d_%Hz")
+                    print(f"[ARPEGE] Run: {run_iso} ({run_id})", flush=True)
+                    return base, run_dt, run_iso
+            except requests.RequestException:
+                continue
+    raise RuntimeError("ARPEGE (+102h) tamamlanmis run bulunamadi.")
+
+
+def _download_file(url: str, dest_path: str) -> None:
+    for attempt in range(4):
+        try:
+            with SESSION.get(url, stream=True, timeout=120, allow_redirects=True) as r:
+                r.raise_for_status()
+                with open(dest_path, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=1024 * 1024):
+                        if chunk:
+                            f.write(chunk)
+            return
+        except requests.RequestException:
+            if attempt == 3:
+                raise
+            time.sleep(2 ** attempt)
+
+
+def _classify_message(gid) -> tuple[str | None, int]:
+    """GRIB2 mesajını standart değişken adına eşler; ilgisiz mesajları hızla eler."""
+    end_step = int(eccodes.codes_get(gid, "endStep"))
+    if end_step not in WANT_STEPS_SET:
+        return None, end_step
+
+    short = eccodes.codes_get(gid, "shortName")
+    levtype = eccodes.codes_get(gid, "typeOfLevel")
+    level = int(eccodes.codes_get(gid, "level"))
+
+    if levtype == "heightAboveGround":
+        if level == 2:
+            if short in ("2t", "t"):
+                return "t2m", end_step
+            if short in ("2d", "d2m"):
+                return "td2m", end_step
+            if short in ("2r", "r"):
+                return "rh2m", end_step
+        elif level == 10:
+            if short in ("10u", "u"):
+                return "u10", end_step
+            if short in ("10v", "v"):
+                return "v10", end_step
+            if short in ("10fg", "fg10", "gust"):
+                return "gust10", end_step
+    elif levtype == "meanSea" and short in ("prmsl", "msl"):
+        return "mslp", end_step
+    elif levtype in ("surface", "entireAtmosphere"):
+        if short == "tp":
+            return "precip", end_step
+        if short in ("rain", "lsrr", "crr"):
+            return "rain", end_step
+        if short in ("snow", "lssfr", "csf"):
+            return "snow", end_step
+        if short in ("tcc", "tcdc"):
+            return "tcc", end_step
+        if short in ("ssrd", "dswrf"):
+            return "swrad", end_step
+        if short in ("z", "orog") and end_step == 0:
+            return "orog", end_step
+    elif levtype == "isobaricInhPa" and level in PL_LEVELS:
+        if short == "t":
+            return f"t{level}", end_step
+        if short in ("gh", "z"):
+            return f"gh{level}", end_step
+        if short == "r":
+            return f"rh{level}", end_step
+
+    return None, end_step
+
+
+def _extract_package(grib_path: str, target_lons_sub: np.ndarray, store: dict[tuple[str, int], np.ndarray]) -> None:
+    """Paketteki yalnızca gerekli adımları decode edip doğrudan TARGET_LATS x target_lons_sub üzerine eşler."""
+    pts = None
+    flip_lat = False
+    lon_order = None
+
+    with open(grib_path, "rb") as f:
+        while True:
+            gid = eccodes.codes_grib_new_from_file(f)
+            if gid is None:
+                break
+            try:
+                tag, step = _classify_message(gid)
+                if tag is None:
+                    continue
+
+                ni = int(eccodes.codes_get(gid, "Ni"))
+                nj = int(eccodes.codes_get(gid, "Nj"))
+                vals = eccodes.codes_get_values(gid).astype(np.float32)
+                if eccodes.codes_get(gid, "bitmapPresent") == 1:
+                    missing = eccodes.codes_get(gid, "missingValue")
+                    vals[vals == missing] = np.nan
+                arr = vals.reshape(nj, ni)
+
+                if pts is None:
+                    lat1 = float(eccodes.codes_get(gid, "latitudeOfFirstGridPointInDegrees"))
+                    lat2 = float(eccodes.codes_get(gid, "latitudeOfLastGridPointInDegrees"))
+                    lon1 = float(eccodes.codes_get(gid, "longitudeOfFirstGridPointInDegrees"))
+                    di = float(eccodes.codes_get(gid, "iDirectionIncrementInDegrees"))
+
+                    lats_raw = np.linspace(lat1, lat2, nj, dtype=np.float64)
+                    flip_lat = lats_raw[0] > lats_raw[-1]
+                    lats_asc = lats_raw[::-1] if flip_lat else lats_raw
+
+                    lons_raw = (lon1 + np.arange(ni, dtype=np.float64) * di) % 360.0
+                    lons_180 = np.where(lons_raw > 180.0, lons_raw - 360.0, lons_raw)
+                    lon_order = np.argsort(lons_180)
+                    lons_asc = lons_180[lon_order]
+
+                    lon2d, lat2d = np.meshgrid(target_lons_sub, TARGET_LATS)
+                    pts = np.column_stack((lat2d.ravel(), lon2d.ravel()))
+                    grid_meta = (lats_asc, lons_asc, (len(TARGET_LATS), len(target_lons_sub)))
+
+                if flip_lat:
+                    arr = arr[::-1, :]
+                arr = arr[:, lon_order]
+
+                lats_asc, lons_asc, out_shape = grid_meta
+                interp = RegularGridInterpolator(
+                    (lats_asc, lons_asc), arr, method="linear", bounds_error=False, fill_value=np.nan
+                )
+                mapped = interp(pts).reshape(out_shape).astype(np.float32)
+                store[(tag, step)] = mapped
+            finally:
+                eccodes.codes_release(gid)
+
+
+def _to_celsius(arr: np.ndarray) -> np.ndarray:
+    return arr - 273.15 if float(np.nanmedian(arr)) > 150.0 else arr
+
+
+def _compute_rh(t_c: np.ndarray, td_c: np.ndarray) -> np.ndarray:
+    rh = 100.0 * np.exp((17.625 * td_c) / (243.04 + td_c) - (17.625 * t_c) / (243.04 + t_c))
+    return np.clip(rh, 0.0, 100.0).astype(np.float32)
+
+
+def _compute_td(t_c: np.ndarray, rh_pct: np.ndarray) -> np.ndarray:
+    rh_safe = np.clip(rh_pct, 1.0, 100.0) / 100.0
+    gamma = np.log(rh_safe) + (17.625 * t_c) / (243.04 + t_c)
+    return ((243.04 * gamma) / (17.625 - gamma)).astype(np.float32)
+
+
+def main():
+    base, run_dt, run_iso = detect_latest_completed_run()
+    run_id = run_dt.strftime("%Y%m%d_%Hz")
+
+    stations = build_station_catalog()
+    n_st = len(stations)
+    n_steps = len(STATION_STEPS)
+
+    west_store: dict[tuple[str, int], np.ndarray] = {}
+    east_store: dict[tuple[str, int], np.ndarray] = {}
+    lons_west = TARGET_LONS[WEST_MASK]
+    lons_east = TARGET_LONS[EAST_MASK]
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # 1. EURAT01 (0.1°) paketlerini tek tek indir -> çıkar -> diskten sil
+        for pkg in ("SP1", "SP2", "IP1"):
+            for win in WINDOWS_01:
+                url = _pkg_url(base, run_iso, "01", pkg, win)
+                local_grib = os.path.join(tmpdir, f"01_{pkg}_{win}.grib2")
+                _download_file(url, local_grib)
+                _extract_package(local_grib, lons_west, west_store)
+                os.remove(local_grib)
+            print(f"[ARPEGE 0.1°] {pkg} paketi islendi.", flush=True)
+
+        # 2. GLOB025 (0.25°) paketlerinden 42°E doğusunu yamala
+        for pkg in ("SP1", "SP2", "IP1"):
+            for win in WINDOWS_025:
+                url = _pkg_url(base, run_iso, "025", pkg, win)
+                local_grib = os.path.join(tmpdir, f"025_{pkg}_{win}.grib2")
+                _download_file(url, local_grib)
+                _extract_package(local_grib, lons_east, east_store)
+                os.remove(local_grib)
+            print(f"[ARPEGE 0.25°] Dogu yamasi {pkg} islendi.", flush=True)
+
+        # 3. Batı (0.1°) ve Doğu (0.25°) yarılarını tek bir 0.1° matriste birleştir
+        merged: dict[tuple[str, int], np.ndarray] = {}
+        all_keys = set(west_store.keys()) | set(east_store.keys())
+        for key in all_keys:
+            w_arr = west_store.get(key)
+            e_arr = east_store.get(key)
+            if w_arr is None:
+                w_arr = np.full((len(TARGET_LATS), len(lons_west)), np.nan, dtype=np.float32)
+            if e_arr is None:
+                e_arr = np.full((len(TARGET_LATS), len(lons_east)), np.nan, dtype=np.float32)
+            merged[key] = np.concatenate([w_arr, e_arr], axis=1)
+
+        west_store.clear()
+        east_store.clear()
+
+        # 4. Harita çizimi ve 4.765 istasyon örneklemesi
+        regridders = {
+            name: RegularLatLonRegridder(TARGET_LATS, TARGET_LONS, cfg["bbox"], cfg["width"], cfg["height"])
+            for name, cfg in DOMAINS.items()
+        }
+        sampler = RegularGridStationSampler(TARGET_LATS, TARGET_LONS, stations)
+
+        var_names = [
+            "t2m", "td2m", "rh2m", "mslp", "precip", "w10", "wdir10", "gust10", "tcc", "swrad",
+            "t925", "t850", "t700", "t500", "gh925", "gh850", "gh700", "gh500", "rh850", "rh700",
+        ]
+        series_by_var = {v: np.full((n_steps, n_st), np.nan, dtype=np.float32) for v in var_names}
+        model_elev_m = np.full(n_st, np.nan, dtype=np.float32)
+
+        if ("orog", 0) in merged:
+            orog = merged[("orog", 0)]
+            if float(np.nanmax(orog)) > 15000.0:
+                orog = orog / 9.80665
+            model_elev_m = sampler.sample(orog).astype(np.float32)
+
+        tp_cum_cache: dict[int, np.ndarray] = {}
+        prev_tp = np.zeros((len(TARGET_LATS), len(TARGET_LONS)), dtype=np.float32)
+        prev_ssrd = np.zeros_like(prev_tp)
+        prev_step = 0
+        map_upload_queue: list[tuple[str, str, str, int]] = []
+
+        for step_idx, step in enumerate(STATION_STEPS):
+            t2m_c = _to_celsius(merged[("t2m", step)])
+            mslp_raw = merged[("mslp", step)]
+            mslp_hpa = mslp_raw / 100.0 if float(np.nanmedian(mslp_raw)) > 5000.0 else mslp_raw
+
+            if ("td2m", step) in merged and ("rh2m", step) in merged:
+                td2m_c = _to_celsius(merged[("td2m", step)])
+                rh2m = np.clip(merged[("rh2m", step)], 0.0, 100.0)
+            elif ("td2m", step) in merged:
+                td2m_c = _to_celsius(merged[("td2m", step)])
+                rh2m = _compute_rh(t2m_c, td2m_c)
+            elif ("rh2m", step) in merged:
+                rh2m = np.clip(merged[("rh2m", step)], 0.0, 100.0)
+                td2m_c = _compute_td(t2m_c, rh2m)
+            else:
+                td2m_c = np.full_like(t2m_c, np.nan)
+                rh2m = np.full_like(t2m_c, np.nan)
+
+            u10, v10 = merged[("u10", step)], merged[("v10", step)]
+            w10_kmh = np.hypot(u10, v10) * 3.6
+            wdir10 = (np.rad2deg(np.arctan2(-u10, -v10)) + 360.0) % 360.0
+
+            if step == 0:
+                tp_cum = np.zeros_like(t2m_c)
+                step_prec = np.zeros_like(t2m_c)
+                swrad = np.zeros_like(t2m_c)
+            else:
+                if ("precip", step) in merged:
+                    p_arr = merged[("precip", step)]
+                elif ("rain", step) in merged or ("snow", step) in merged:
+                    p_arr = merged.get(("rain", step), np.zeros_like(t2m_c)) + merged.get(("snow", step), np.zeros_like(t2m_c))
+                else:
+                    p_arr = prev_tp
+                tp_cum = np.maximum(0.0, p_arr)
+                step_prec = np.maximum(0.0, tp_cum - prev_tp)
+
+                if ("swrad", step) in merged:
+                    dt_sec = max(1, (step - prev_step) * 3600)
+                    swrad = np.maximum(0.0, (merged[("swrad", step)] - prev_ssrd) / dt_sec)
+                    prev_ssrd = merged[("swrad", step)]
+                else:
+                    swrad = np.full_like(t2m_c, np.nan)
+
+            prev_tp = tp_cum
+            prev_step = step
+            if step in MAP_STEPS:
+                tp_cum_cache[step] = tp_cum.copy()
+
+            series_by_var["t2m"][step_idx] = sampler.sample(t2m_c)
+            series_by_var["td2m"][step_idx] = sampler.sample(td2m_c)
+            series_by_var["rh2m"][step_idx] = sampler.sample(rh2m)
+            series_by_var["mslp"][step_idx] = sampler.sample(mslp_hpa)
+            series_by_var["precip"][step_idx] = sampler.sample(step_prec)
+            series_by_var["w10"][step_idx] = sampler.sample(w10_kmh)
+            series_by_var["wdir10"][step_idx] = sampler.sample(wdir10)
+            series_by_var["swrad"][step_idx] = sampler.sample(swrad)
+            if ("gust10", step) in merged:
+                series_by_var["gust10"][step_idx] = sampler.sample(merged[("gust10", step)] * 3.6)
+            if ("tcc", step) in merged:
+                tcc_arr = merged[("tcc", step)]
+                tcc_pct = tcc_arr * 100.0 if float(np.nanmax(tcc_arr)) <= 1.05 else tcc_arr
+                series_by_var["tcc"][step_idx] = sampler.sample(np.clip(tcc_pct, 0.0, 100.0))
+
+            for lv in PL_LEVELS:
+                if (f"t{lv}", step) in merged:
+                    series_by_var[f"t{lv}"][step_idx] = sampler.sample(_to_celsius(merged[(f"t{lv}", step)]))
+                if (f"gh{lv}", step) in merged:
+                    gh_arr = merged[(f"gh{lv}", step)]
+                    if float(np.nanmedian(gh_arr)) > 15000.0:
+                        gh_arr = gh_arr / 9.80665
+                    series_by_var[f"gh{lv}"][step_idx] = sampler.sample(gh_arr)
+            for lv in (850, 700):
+                if (f"rh{lv}", step) in merged:
+                    series_by_var[f"rh{lv}"][step_idx] = sampler.sample(np.clip(merged[(f"rh{lv}", step)], 0.0, 100.0))
+
+            if step in MAP_STEPS:
+                t850_c = _to_celsius(merged[("t850", step)])
+                gh500_m = None
+                if ("gh500", step) in merged:
+                    gh_arr = merged[("gh500", step)]
+                    gh500_m = gh_arr / 9.80665 if float(np.nanmedian(gh_arr)) > 15000.0 else gh_arr
+
+                precip_24h = None
+                if step >= 24 and (step - 24) in tp_cum_cache:
+                    precip_24h = np.maximum(0.0, tp_cum_cache[step] - tp_cum_cache[step - 24])
+
+                for dom_name, reg in regridders.items():
+                    prefix = f"v1/maps/arpege/{run_id}/{dom_name}"
+
+                    p_t850 = os.path.join(tmpdir, f"{dom_name}_t850_f{step:03d}.webp")
+                    colorize_to_webp(reg.apply(t850_c), "t850", p_t850)
+                    map_upload_queue.append((p_t850, f"{prefix}/t850_f{step:03d}.webp", "image/webp", 21600))
+
+                    p_t2m = os.path.join(tmpdir, f"{dom_name}_t2m_f{step:03d}.webp")
+                    colorize_to_webp(reg.apply(t2m_c), "t2m", p_t2m)
+                    map_upload_queue.append((p_t2m, f"{prefix}/t2m_f{step:03d}.webp", "image/webp", 21600))
+
+                    p_mslp = os.path.join(tmpdir, f"{dom_name}_mslp_f{step:03d}.geojson")
+                    export_contours_geojson(reg.apply(mslp_hpa), reg.lons, reg.lats, p_mslp, step=4, prop_name="hpa")
+                    map_upload_queue.append((p_mslp, f"{prefix}/mslp_f{step:03d}.geojson", "application/geo+json", 21600))
+
+                    if gh500_m is not None:
+                        p_z500 = os.path.join(tmpdir, f"{dom_name}_z500_f{step:03d}.geojson")
+                        export_contours_geojson(reg.apply(gh500_m / 10.0), reg.lons, reg.lats, p_z500, step=4, prop_name="dam")
+                        map_upload_queue.append((p_z500, f"{prefix}/z500_f{step:03d}.geojson", "application/geo+json", 21600))
+
+                    if precip_24h is not None:
+                        p_prec = os.path.join(tmpdir, f"{dom_name}_precip_24h_f{step:03d}.webp")
+                        colorize_to_webp(reg.apply(precip_24h), "precip_24h", p_prec)
+                        map_upload_queue.append((p_prec, f"{prefix}/precip_24h_f{step:03d}.webp", "image/webp", 21600))
+
+                for old_k in [k for k in tp_cum_cache if k < step - 24]:
+                    del tp_cum_cache[old_k]
+
+        print(f"[ARPEGE] {len(map_upload_queue)} harita dosyasi R2'ye yukleniyor...", flush=True)
+        upload_files_parallel(map_upload_queue, max_workers=12)
+
+        print("[ARPEGE] TR ilceleri + EU sehirleri R2'ye yukleniyor...", flush=True)
+        station_meta = upload_station_outputs(
+            model="arpege",
+            run_iso=run_iso,
+            run_id=run_id,
+            steps_hours=STATION_STEPS,
+            stations=stations,
+            series_by_var=series_by_var,
+            model_elev_m=model_elev_m,
+            tmpdir=tmpdir,
+        )
+
+    sorted_map_steps = sorted(MAP_STEPS)
+    manifest = {
+        "schemaVersion": "1.0",
+        "model": "arpege",
+        "label": "Météo-France ARPEGE 0.1° (~11 km)",
+        "runIso": run_iso,
+        "runId": run_id,
+        "updatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "domains": {
+            k: {"bbox": v["bbox"], "crs": "EPSG:3857", "width": v["width"], "height": v["height"]}
+            for k, v in DOMAINS.items()
+        },
+        "stepsHours": sorted_map_steps,
+        "layers": {
+            "t850": {"format": "webp", "unit": "°C", "steps": sorted_map_steps},
+            "t2m": {"format": "webp", "unit": "°C", "steps": sorted_map_steps},
+            "mslp": {"format": "geojson", "unit": "hPa", "steps": sorted_map_steps},
+            "z500": {"format": "geojson", "unit": "dam", "steps": sorted_map_steps},
+            "precip_24h": {"format": "webp", "unit": "mm", "steps": [h for h in sorted_map_steps if h >= 24]},
+        },
+        "pathTemplate": f"v1/maps/arpege/{run_id}/{{domain}}/{{layer}}_f{{step3}}.{{ext}}",
+        "stations": {**station_meta, "stepsHours": STATION_STEPS},
+        "attribution": "Météo-France Open Data (Etalab 2.0) & GeoNames (CC BY 4.0)",
+    }
+    upload_json("v1/manifests/arpege.json", manifest, max_age=300)
+    print(f"[ARPEGE] TAMAMLANDI! ({station_meta['stationCount']} nokta, {station_meta['groupCount']} grup)", flush=True)
+
+
+if __name__ == "__main__":
+    main()
