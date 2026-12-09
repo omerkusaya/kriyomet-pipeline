@@ -13,8 +13,10 @@ import requests
 from core.r2 import upload_files_parallel, upload_json
 from core.render import (
     RegularLatLonRegridder,
-    colorize_to_webp,
-    export_contours_geojson,
+    build_manifest_layers,
+    compute_snow_level_m,
+    compute_snow_step_cm,
+    render_step_maps,
 )
 from core.stations import (
     RegularGridStationSampler,
@@ -22,7 +24,6 @@ from core.stations import (
     upload_station_outputs,
 )
 
-# Birincil: GCS (hızlı, AWS SlowDown yok) | Yedekler: AWS & NOMADS
 MIRRORS = [
     ("gcs", "https://storage.googleapis.com/global-forecast-system"),
     ("aws", "https://noaa-gfs-bdp-pds.s3.amazonaws.com"),
@@ -36,8 +37,8 @@ DOMAINS = {
 
 CROP_BBOX = (-14.0, 30.0, 50.0, 68.0)
 
-# ECMWF ile birebir aynı 10 günlük zaman ızgarası (53 adım)
-STATION_STEPS = list(range(0, 121, 1)) + list(range(123, 385, 3))  # 209 adım (16 gün)
+# Tam vade: 0-120s saatlik (121 adım) + 123-384s 3 saatlik (88 adım) = 209 adım (16 gün)
+STATION_STEPS = list(range(0, 121, 1)) + list(range(123, 385, 3))
 MAP_STEPS = (
     set(range(0, 49, 3))
     | set(range(54, 121, 6))
@@ -52,7 +53,7 @@ _THREAD_LOCAL = threading.local()
 def _get_session() -> requests.Session:
     if not hasattr(_THREAD_LOCAL, "session"):
         s = requests.Session()
-        s.headers.update({"User-Agent": "Kriyomet-Pipeline/2.0 (NOAA GFS Open Data)"})
+        s.headers.update({"User-Agent": "Kriyomet-Pipeline/2.2 (NOAA GFS Open Data)"})
         _THREAD_LOCAL.session = s
     return _THREAD_LOCAL.session
 
@@ -100,18 +101,14 @@ def detect_latest_completed_run() -> tuple[list[tuple[str, str]], datetime]:
                 r = sess.head(url, timeout=15)
                 if r.status_code == 200:
                     ordered = [(name, base)] + [m for m in MIRRORS if m[0] != name]
-                    print(f"[GFS 0.25°] Kaynak: {name} | Run: {run_dt.strftime('%Y-%m-%d %H:%M UTC')}", flush=True)
+                    print(f"[GFS 0.25°] Kaynak: {name} | Run: {run_dt.strftime('%Y-%m-%d %H:%M UTC')} (+384h)", flush=True)
                     return ordered, run_dt
             except requests.RequestException:
                 continue
-    raise RuntimeError("GFS 0.25° (+240h) tamamlanmis run bulunamadi.")
+    raise RuntimeError("GFS 0.25° (+384h) tamamlanmis run bulunamadi.")
 
 
 def _parse_gfs_idx(idx_text: str, step: int) -> list[tuple[str, int, int | None]]:
-    """
-    GFS .idx dosyasından yalnızca gerekli alanların (tag, start_byte, end_byte) listesini çıkarır.
-    APCP için hem 0-N toplam hem de 3/6 saatlik kova formatını otomatik ayırır.
-    """
     raw_entries = []
     for line in idx_text.splitlines():
         parts = line.strip().split(":")
@@ -147,7 +144,6 @@ def _parse_gfs_idx(idx_text: str, step: int) -> list[tuple[str, int, int | None]
         elif var == "HGT" and level == "surface" and step == 0:
             tag = "orog"
         elif var == "TCDC" and level.startswith("entire atmosphere"):
-            # Anlık bulutluluğu ortalama bulutluluğa tercih et
             if "tcc" not in selected or "ave" not in fcst:
                 selected["tcc"] = (start, end)
             continue
@@ -175,7 +171,6 @@ def _parse_gfs_idx(idx_text: str, step: int) -> list[tuple[str, int, int | None]
             selected[tag] = (start, end)
 
     if apcp_candidates:
-        # 0-step toplam birikim varsa doğrudan onu al; yoksa en dar kovayı (3s veya 6s) seç
         zero_based = [c for c in apcp_candidates if c[0] == 0]
         chosen = zero_based[0] if zero_based else min(apcp_candidates, key=lambda c: c[1] - c[0])
         a, b, start, end = chosen
@@ -237,7 +232,6 @@ def fetch_step(mirrors: list[tuple[str, str]], run_dt: datetime, step: int):
     records = _parse_gfs_idx(idx_bytes.decode("utf-8", errors="ignore"), step)
     records.sort(key=lambda x: x[1])
 
-    # 256 KB'dan yakın byte aralıklarını tek HTTP Range isteğinde birleştir
     spans: list[tuple[int, int | None, list[tuple[str, int, int | None]]]] = []
     for tag, start, end in records:
         if spans and spans[-1][1] is not None and (start - spans[-1][1]) <= 256 * 1024:
@@ -271,7 +265,7 @@ def main():
     stations = build_station_catalog()
     n_st = len(stations)
     n_steps = len(STATION_STEPS)
-    print(f"[GFS 0.25°] Katalog hazir: {n_st} konum (TR + EU)", flush=True)
+    print(f"[GFS 0.25°] Katalog: {n_st} konum | {n_steps} istasyon adimi | {len(MAP_STEPS)} harita adimi", flush=True)
 
     var_names = [
         "t2m", "td2m", "rh2m", "mslp", "precip", "w10", "wdir10", "gust10", "tcc", "swrad",
@@ -282,8 +276,11 @@ def main():
 
     regridders = None
     sampler = None
+    orog_grid = None
     tp_cum_all: dict[int, np.ndarray] = {}
+    snow_cum_cache: dict[int, np.ndarray] = {}
     prev_tp_grid = None
+    snow_cum = None
     map_upload_queue: list[tuple[str, str, str, int]] = []
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -304,7 +301,8 @@ def main():
                     print(f"[GFS 0.25°] Kirpilmis izgaralar hazir: {len(lats)}x{len(lons)}", flush=True)
 
                 if step == 0 and "orog" in fields:
-                    model_elev_m = sampler.sample(fields["orog"]).astype(np.float32)
+                    orog_grid = fields["orog"].astype(np.float32)
+                    model_elev_m = sampler.sample(orog_grid).astype(np.float32)
 
                 t2m_c = fields["t2m"] - 273.15
                 td2m_c = fields["td2m"] - 273.15
@@ -314,10 +312,13 @@ def main():
                 w10_kmh = np.hypot(u10, v10) * 3.6
                 wdir10 = (np.rad2deg(np.arctan2(-u10, -v10)) + 360.0) % 360.0
 
-                # Birikimli yağış (APCP birimi kg/m^2 = mm)
+                t_lv = {lv: fields[f"t{lv}"] - 273.15 for lv in PL_LEVELS if f"t{lv}" in fields}
+                gh_lv = {lv: fields[f"gh{lv}"] for lv in PL_LEVELS if f"gh{lv}" in fields}
+
                 if step == 0:
                     tp_cum = np.zeros_like(t2m_c)
                     step_prec = np.zeros_like(t2m_c)
+                    snow_cum = np.zeros_like(t2m_c)
                 else:
                     apcp_key = next((k for k in fields if k.startswith("apcp:")), None)
                     if apcp_key is not None:
@@ -335,10 +336,15 @@ def main():
                         tp_cum = prev_tp_grid.copy()
                         step_prec = np.zeros_like(t2m_c)
 
+                    snow_cum = snow_cum + compute_snow_step_cm(
+                        step_prec, t2m_c, rh2m, w10_kmh, [t_lv.get(925), t_lv.get(850), t_lv.get(700), t_lv.get(500)]
+                    )
+
                 prev_tp_grid = tp_cum
                 tp_cum_all[step] = tp_cum.copy()
+                if step in MAP_STEPS:
+                    snow_cum_cache[step] = snow_cum.copy()
 
-                # İstasyonları örnekle
                 series_by_var["t2m"][step_idx] = sampler.sample(t2m_c)
                 series_by_var["td2m"][step_idx] = sampler.sample(td2m_c)
                 series_by_var["rh2m"][step_idx] = sampler.sample(rh2m)
@@ -356,52 +362,42 @@ def main():
                     series_by_var["swrad"][step_idx] = 0.0
 
                 for lv in PL_LEVELS:
-                    if f"t{lv}" in fields:
-                        series_by_var[f"t{lv}"][step_idx] = sampler.sample(fields[f"t{lv}"] - 273.15)
-                    if f"gh{lv}" in fields:
-                        series_by_var[f"gh{lv}"][step_idx] = sampler.sample(fields[f"gh{lv}"])
+                    if lv in t_lv:
+                        series_by_var[f"t{lv}"][step_idx] = sampler.sample(t_lv[lv])
+                    if lv in gh_lv:
+                        series_by_var[f"gh{lv}"][step_idx] = sampler.sample(gh_lv[lv])
                 for lv in (850, 700):
                     if f"rh{lv}" in fields:
                         series_by_var[f"rh{lv}"][step_idx] = sampler.sample(np.clip(fields[f"rh{lv}"], 0.0, 100.0))
 
-                # Harita çizimi
                 if step in MAP_STEPS:
-                    t850_c = fields["t850"] - 273.15
-                    gh500_m = fields.get("gh500")
-                    precip_24h = None
-                    if step >= 24 and (step - 24) in tp_cum_all:
-                        precip_24h = np.maximum(0.0, tp_cum_all[step] - tp_cum_all[step - 24])
+                    precip_24h = np.maximum(0.0, tp_cum_all[step] - tp_cum_all[step - 24]) if (step >= 24 and (step - 24) in tp_cum_all) else None
+                    snow_24h = np.maximum(0.0, snow_cum_cache[step] - snow_cum_cache[step - 24]) if (step >= 24 and (step - 24) in snow_cum_cache) else None
+                    snow_lvl = compute_snow_level_m(
+                        t2m_c, rh2m, orog_grid,
+                        [(gh_lv.get(925), t_lv.get(925)), (gh_lv.get(850), t_lv.get(850)), (gh_lv.get(700), t_lv.get(700)), (gh_lv.get(500), t_lv.get(500))],
+                    )
+                    render_step_maps(
+                        "gfs_025", run_id, step, regridders,
+                        {
+                            "t850": t_lv.get(850),
+                            "t2m": t2m_c,
+                            "wind10m": w10_kmh,
+                            "snow_level": snow_lvl,
+                            "precip_24h": precip_24h,
+                            "snow_24h": snow_24h,
+                            "mslp": mslp_hpa,
+                            "z500_dam": gh_lv[500] / 10.0 if 500 in gh_lv else None,
+                        },
+                        tmpdir, map_upload_queue,
+                    )
 
-                    for dom_name, reg in regridders.items():
-                        prefix = f"v1/maps/gfs_025/{run_id}/{dom_name}"
-
-                        p_t850 = os.path.join(tmpdir, f"{dom_name}_t850_f{step:03d}.webp")
-                        colorize_to_webp(reg.apply(t850_c), "t850", p_t850)
-                        map_upload_queue.append((p_t850, f"{prefix}/t850_f{step:03d}.webp", "image/webp", 21600))
-
-                        p_t2m = os.path.join(tmpdir, f"{dom_name}_t2m_f{step:03d}.webp")
-                        colorize_to_webp(reg.apply(t2m_c), "t2m", p_t2m)
-                        map_upload_queue.append((p_t2m, f"{prefix}/t2m_f{step:03d}.webp", "image/webp", 21600))
-
-                        p_mslp = os.path.join(tmpdir, f"{dom_name}_mslp_f{step:03d}.geojson")
-                        export_contours_geojson(reg.apply(mslp_hpa), reg.lons, reg.lats, p_mslp, step=4, prop_name="hpa")
-                        map_upload_queue.append((p_mslp, f"{prefix}/mslp_f{step:03d}.geojson", "application/geo+json", 21600))
-
-                        if gh500_m is not None:
-                            p_z500 = os.path.join(tmpdir, f"{dom_name}_z500_f{step:03d}.geojson")
-                            export_contours_geojson(reg.apply(gh500_m / 10.0), reg.lons, reg.lats, p_z500, step=4, prop_name="dam")
-                            map_upload_queue.append((p_z500, f"{prefix}/z500_f{step:03d}.geojson", "application/geo+json", 21600))
-
-                        if precip_24h is not None:
-                            p_prec = os.path.join(tmpdir, f"{dom_name}_precip_24h_f{step:03d}.webp")
-                            colorize_to_webp(reg.apply(precip_24h), "precip_24h", p_prec)
-                            map_upload_queue.append((p_prec, f"{prefix}/precip_24h_f{step:03d}.webp", "image/webp", 21600))
-
-                # 24 saatten eski birikim ızgaralarını bellekten temizle
                 for old_k in [k for k in tp_cum_all if k < step - 24]:
                     del tp_cum_all[old_k]
+                    snow_cum_cache.pop(old_k, None)
 
-            print(f"[GFS 0.25°] Adim +{STATION_STEPS[batch_indices[-1]]:03d}h tamamlandi.", flush=True)
+            if STATION_STEPS[batch_indices[-1]] % 24 == 0 or start + batch_size >= n_steps:
+                print(f"[GFS 0.25°] Adim +{STATION_STEPS[batch_indices[-1]]:03d}h tamamlandi.", flush=True)
 
         print(f"[GFS 0.25°] {len(map_upload_queue)} harita dosyasi R2'ye yukleniyor...", flush=True)
         upload_files_parallel(map_upload_queue, max_workers=12)
@@ -425,25 +421,20 @@ def main():
         "label": "NOAA GFS 0.25° (~25 km)",
         "runIso": run_iso,
         "runId": run_id,
+        "maxStepHours": 384,
         "updatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "domains": {
             k: {"bbox": v["bbox"], "crs": "EPSG:3857", "width": v["width"], "height": v["height"]}
             for k, v in DOMAINS.items()
         },
         "stepsHours": sorted_map_steps,
-        "layers": {
-            "t850": {"format": "webp", "unit": "°C", "steps": sorted_map_steps},
-            "t2m": {"format": "webp", "unit": "°C", "steps": sorted_map_steps},
-            "mslp": {"format": "geojson", "unit": "hPa", "steps": sorted_map_steps},
-            "z500": {"format": "geojson", "unit": "dam", "steps": sorted_map_steps},
-            "precip_24h": {"format": "webp", "unit": "mm", "steps": [h for h in sorted_map_steps if h >= 24]},
-        },
+        "layers": build_manifest_layers(sorted_map_steps),
         "pathTemplate": f"v1/maps/gfs_025/{run_id}/{{domain}}/{{layer}}_f{{step3}}.{{ext}}",
         "stations": {**station_meta, "stepsHours": STATION_STEPS},
         "attribution": "NOAA GFS Open Data (Public Domain) & GeoNames (CC BY 4.0)",
     }
     upload_json("v1/manifests/gfs_025.json", manifest, max_age=300)
-    print(f"[GFS 0.25°] TAMAMLANDI! ({station_meta['stationCount']} nokta, {station_meta['groupCount']} grup)", flush=True)
+    print(f"[GFS 0.25°] TAMAMLANDI! (+384h, {station_meta['stationCount']} nokta)", flush=True)
 
 
 if __name__ == "__main__":
