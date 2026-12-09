@@ -3,7 +3,7 @@ name: Pipeline - ECMWF IFS 0.1° (~9 km + TR/EU Stations)
 on:
   workflow_dispatch:
   schedule:
-    - cron: "47 9,21 * * *"
+    - cron: "47 3,9,15,21 * * *"
 
 concurrency:
   group: model-ecmwf-01
