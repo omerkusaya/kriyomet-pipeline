@@ -3,7 +3,7 @@ name: Pipeline - Météo-France ARPEGE 0.1° (~11 km + TR/EU Stations)
 on:
   workflow_dispatch:
   schedule:
-    - cron: "53 3,9,15,21 * * *"   # 00/06/12/18Z run'ları yayınlandıktan sonra (UTC)
+    - cron: "13 5,11,17,23 * * *"   # 00/06/12/18Z run'ları yayınlandıktan sonra (UTC)
 
 concurrency:
   group: model-arpege
