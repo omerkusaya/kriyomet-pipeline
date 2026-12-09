@@ -1,4 +1,5 @@
 import json
+import os
 import numpy as np
 from PIL import Image
 from scipy.spatial import cKDTree
@@ -20,6 +21,40 @@ PALETTES = {
         (65.0,215,  25,  25, 250),
         (95.0,150,  15, 165, 255),
         (150.,235, 140, 245, 255),
+    ],
+    "snow_24h": [
+        (0.0,   0,   0,   0,   0),
+        (0.3,   0,   0,   0,   0),
+        (0.8, 190, 235, 255, 185),
+        (2.5, 115, 200, 255, 210),
+        (6.0,  45, 135, 245, 225),
+        (12.0, 85,  75, 230, 235),
+        (22.0,165,  45, 215, 245),
+        (35.0,220,  35, 135, 250),
+        (55.0,250, 165, 225, 255),
+        (90.0,255, 245, 255, 255),
+    ],
+    "wind10m": [
+        (0.0,   0,   0,   0,   0),
+        (12.0,  0,   0,   0,   0),
+        (18.0, 75, 195, 180, 145),
+        (28.0, 45, 175, 115, 180),
+        (38.0,235, 215,  45, 210),
+        (52.0,245, 130,  20, 230),
+        (70.0,220,  30,  30, 245),
+        (90.0,175,  20, 175, 255),
+        (120.,110,  15, 130, 255),
+    ],
+    "snow_level": [
+        (0.0,  220, 248, 255, 220),
+        (250., 135, 215, 255, 215),
+        (600.,  50, 145, 245, 215),
+        (1000., 45, 190, 170, 210),
+        (1400., 95, 205,  95, 205),
+        (1800.,230, 215,  55, 205),
+        (2400.,245, 135,  30, 210),
+        (3200.,210,  55,  35, 215),
+        (4200.,135,  25,  45, 220),
     ],
     "t850": [
         (-24.0, 180, 190, 255, 220),
@@ -72,8 +107,6 @@ def mercator_grid(bbox: list[float], width: int, height: int) -> tuple[np.ndarra
 
 
 class IcosahedralRegridder:
-    """ICON üçgen ızgarasından Web Mercator piksellerine IDW eşleyici."""
-
     def __init__(self, clat: np.ndarray, clon: np.ndarray, bbox: list[float], width: int, height: int):
         west, south, east, north = bbox
         margin = 1.2
@@ -103,8 +136,6 @@ class IcosahedralRegridder:
 
 
 class RegularLatLonRegridder:
-    """ECMWF, GFS, GEM, ARPEGE düzenli (lat, lon) ızgaralarından Web Mercator'e bilinear eşleyici."""
-
     def __init__(self, src_lats_asc: np.ndarray, src_lons_asc: np.ndarray, bbox: list[float], width: int, height: int):
         self.src_lats = src_lats_asc
         self.src_lons = src_lons_asc
@@ -125,7 +156,102 @@ class RegularLatLonRegridder:
         return interp(self.pts).reshape(self.shape).astype(np.float32)
 
 
-def colorize_to_webp(grid: np.ndarray, palette_name: str, out_path: str, quality: int = 88) -> None:
+def compute_wet_bulb_stull(t_c: np.ndarray, rh_pct: np.ndarray | None) -> np.ndarray:
+    """Stull (2011) yaş termometre sıcaklığı (°C); eksik RH varsa %85 varsayımıyla güvenli çalışır."""
+    if rh_pct is None:
+        rh = np.full_like(t_c, 85.0, dtype=np.float32)
+    else:
+        rh = np.where(np.isnan(rh_pct), 85.0, rh_pct)
+    rh = np.clip(rh, 5.0, 100.0)
+    t = np.clip(t_c, -40.0, 50.0)
+    tw = (
+        t * np.arctan(0.151977 * np.sqrt(rh + 8.313659))
+        + np.arctan(t + rh)
+        - np.arctan(rh - 1.676331)
+        + 0.00391838 * np.power(rh, 1.5) * np.arctan(0.023101 * rh)
+        - 4.686035
+    )
+    return np.minimum(tw, t_c).astype(np.float32)
+
+
+def compute_snow_step_cm(
+    step_prec_mm: np.ndarray,
+    t2m_c: np.ndarray,
+    rh2m_pct: np.ndarray | None,
+    w10_kmh: np.ndarray | None,
+    t_levels_c: list[np.ndarray | None],
+) -> np.ndarray:
+    """Stull Tw fazı + sıcak burun kontrolü + rüzgar düzeltmeli Kuchera SLR (5–20:1) ile kar (cm)."""
+    tw = compute_wet_bulb_stull(t2m_c, rh2m_pct)
+    f_snow = np.clip((1.5 - tw) / 2.0, 0.0, 1.0)
+
+    # Sıcak burun kontrolü (925/850 hPa > +1.5°C iken yüzey <= 0°C -> donan yağmur)
+    warm_nose = np.zeros_like(t2m_c, dtype=bool)
+    for t_lv in t_levels_c[:2]:
+        if t_lv is not None:
+            warm_nose |= (t_lv > 1.5) & (t2m_c <= 0.0)
+    f_snow = np.where(warm_nose, 0.0, f_snow)
+
+    # Kuchera T_max (Kelvin)
+    t_max_c = t2m_c.copy()
+    for t_lv in t_levels_c:
+        if t_lv is not None:
+            t_max_c = np.fmax(t_max_c, t_lv)
+    t_max_k = t_max_c + 273.15
+
+    slr0 = np.where(t_max_k > 271.16, 12.0 + 2.0 * (271.16 - t_max_k), 12.0 + (271.16 - t_max_k))
+    if w10_kmh is not None:
+        w = np.nan_to_num(w10_kmh, nan=10.0)
+        wind_fac = np.where(w > 25.0, np.maximum(0.65, 1.0 - 0.012 * (w - 25.0)), 1.0)
+    else:
+        wind_fac = 1.0
+    slr = np.clip(slr0 * wind_fac, 5.0, 20.0)
+
+    prec = np.maximum(0.0, np.nan_to_num(step_prec_mm, nan=0.0))
+    return (prec * f_snow * slr / 10.0).astype(np.float32)
+
+
+def compute_snow_level_m(
+    t2m_c: np.ndarray,
+    rh2m_pct: np.ndarray | None,
+    orog_m: np.ndarray | None,
+    level_pairs: list[tuple[np.ndarray | None, np.ndarray | None]],
+) -> np.ndarray:
+    """
+    Yüzey Tw ve basınç seviyesi (gh_m, t_c) çiftlerinden kar sınırı (m ASL).
+    Yüzey zaten <= +0.5°C ise kesinlikle 0 m döner (asla donma altındaki yüzeyin üzerinde çıkmaz).
+    """
+    tw_sfc = compute_wet_bulb_stull(t2m_c, rh2m_pct)
+    z_sfc = np.zeros_like(t2m_c, dtype=np.float32) if orog_m is None else np.maximum(0.0, np.nan_to_num(orog_m, nan=0.0))
+
+    found = tw_sfc <= 0.5
+    snow_lvl = np.where(found, 0.0, np.nan).astype(np.float32)
+
+    z_lo = z_sfc.copy()
+    t_lo = tw_sfc.copy()
+
+    for gh_m, t_lv in level_pairs:
+        if gh_m is None or t_lv is None:
+            continue
+        valid_hi = (~np.isnan(gh_m)) & (~np.isnan(t_lv)) & (gh_m > z_lo + 40.0)
+        cross = (~found) & valid_hi & (t_lv <= 0.5) & (t_lo > 0.5)
+        if np.any(cross):
+            frac = np.clip((t_lo - 0.5) / np.maximum(t_lo - t_lv, 0.1), 0.0, 1.0)
+            z_cross = z_lo + frac * (gh_m - z_lo)
+            snow_lvl = np.where(cross, z_cross, snow_lvl)
+            found |= cross
+
+        advance = (~found) & valid_hi
+        z_lo = np.where(advance, gh_m, z_lo)
+        t_lo = np.where(advance, t_lv, t_lo)
+
+    # Üst seviyelerde hâlâ +0.5°C altına düşmediyse standart nemli lapse rate yedeği
+    fallback = z_sfc + np.maximum(0.0, tw_sfc - 0.5) / 0.006
+    snow_lvl = np.where(np.isnan(snow_lvl), fallback, snow_lvl)
+    return np.clip(snow_lvl, 0.0, 4500.0).astype(np.float32)
+
+
+def colorize_to_webp(grid: np.ndarray, palette_name: str, out_path: str, quality: int = 86) -> None:
     stops = PALETTES[palette_name]
     vals = np.array([s[0] for s in stops], dtype=np.float32)
     rgba_stops = np.array([s[1:] for s in stops], dtype=np.float32)
@@ -179,3 +305,55 @@ def export_isobars_geojson(
     mslp_hpa: np.ndarray, lons: np.ndarray, lats: np.ndarray, out_path: str, step_hpa: int = 4
 ) -> None:
     export_contours_geojson(mslp_hpa, lons, lats, out_path, step=step_hpa, prop_name="hpa")
+
+
+def render_step_maps(
+    model_key: str,
+    run_id: str,
+    step: int,
+    regridders: dict,
+    fields: dict[str, np.ndarray | None],
+    tmpdir: str,
+    upload_queue: list[tuple[str, str, str, int]],
+) -> None:
+    """
+    Tüm 5 model için ortak 8 katmanlı harita üretici:
+    fields keys: t850, t2m, wind10m, snow_level, precip_24h, snow_24h, mslp, z500_dam
+    """
+    webp_layers = ("t850", "t2m", "wind10m", "snow_level", "precip_24h", "snow_24h")
+    for dom_name, reg in regridders.items():
+        prefix = f"v1/maps/{model_key}/{run_id}/{dom_name}"
+
+        for lyr in webp_layers:
+            arr = fields.get(lyr)
+            if arr is None:
+                continue
+            out_p = os.path.join(tmpdir, f"{dom_name}_{lyr}_f{step:03d}.webp")
+            colorize_to_webp(reg.apply(arr), lyr, out_p)
+            upload_queue.append((out_p, f"{prefix}/{lyr}_f{step:03d}.webp", "image/webp", 21600))
+
+        mslp = fields.get("mslp")
+        if mslp is not None:
+            out_p = os.path.join(tmpdir, f"{dom_name}_mslp_f{step:03d}.geojson")
+            export_contours_geojson(reg.apply(mslp), reg.lons, reg.lats, out_p, step=4, prop_name="hpa")
+            upload_queue.append((out_p, f"{prefix}/mslp_f{step:03d}.geojson", "application/geo+json", 21600))
+
+        z500_dam = fields.get("z500_dam")
+        if z500_dam is not None:
+            out_p = os.path.join(tmpdir, f"{dom_name}_z500_f{step:03d}.geojson")
+            export_contours_geojson(reg.apply(z500_dam), reg.lons, reg.lats, out_p, step=4, prop_name="dam")
+            upload_queue.append((out_p, f"{prefix}/z500_f{step:03d}.geojson", "application/geo+json", 21600))
+
+
+def build_manifest_layers(sorted_map_steps: list[int]) -> dict:
+    steps_24h = [h for h in sorted_map_steps if h >= 24]
+    return {
+        "t850": {"format": "webp", "unit": "°C", "steps": sorted_map_steps},
+        "t2m": {"format": "webp", "unit": "°C", "steps": sorted_map_steps},
+        "wind10m": {"format": "webp", "unit": "km/sa", "steps": sorted_map_steps},
+        "snow_level": {"format": "webp", "unit": "m", "steps": sorted_map_steps},
+        "precip_24h": {"format": "webp", "unit": "mm", "steps": steps_24h},
+        "snow_24h": {"format": "webp", "unit": "cm", "steps": steps_24h},
+        "mslp": {"format": "geojson", "unit": "hPa", "steps": sorted_map_steps},
+        "z500": {"format": "geojson", "unit": "dam", "steps": sorted_map_steps},
+    }
