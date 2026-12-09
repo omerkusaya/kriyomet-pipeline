@@ -31,14 +31,13 @@ DOMAINS = {
 
 CROP_BBOX = (-14.0, 30.0, 50.0, 68.0)
 
-# ECMWF & GFS ile birebir aynı 10 günlük zaman ızgarası (53 adım)
-STATION_STEPS = list(range(0, 73, 3)) + list(range(78, 241, 6))
-MAP_STEPS = {0, 6, 12, 18, 24, 30, 36, 42, 48, 54, 60, 66, 72, 84, 96, 108, 120, 144, 168, 192, 216, 240}
+# Tam vade: 0-84s saatlik (85 adım) + 87-240s 3 saatlik (52 adım) = 137 adım
+STATION_STEPS = list(range(0, 85, 1)) + list(range(87, 241, 3))
+MAP_STEPS = set(range(0, 49, 3)) | set(range(54, 121, 6)) | set(range(132, 241, 12))
 
 PL_LEVELS = (925, 850, 700, 500)
 _THREAD_LOCAL = threading.local()
 
-# 2026 MSC Datamart dosya adlarını dinamik eşleyen desenler (değişikliklere dayanıklı)
 VAR_PATTERNS = {
     "t2m": [r"^AirTemp_AGL-2m$", r"^TMP_TGL_2$"],
     "td2m": [r"^DewPoint.*_AGL-2m$", r"^DPT_TGL_2$"],
@@ -66,7 +65,7 @@ for _lv in (850, 700):
 def _get_session() -> requests.Session:
     if not hasattr(_THREAD_LOCAL, "session"):
         s = requests.Session()
-        s.headers.update({"User-Agent": "Kriyomet-Pipeline/2.0 (ECCC MSC Open Data)"})
+        s.headers.update({"User-Agent": "Kriyomet-Pipeline/2.1 (ECCC MSC Open Data)"})
         _THREAD_LOCAL.session = s
     return _THREAD_LOCAL.session
 
@@ -97,10 +96,6 @@ def _list_grib_files(dir_url: str) -> list[str]:
 
 
 def detect_latest_completed_run() -> tuple[datetime, str, dict[str, str]]:
-    """
-    Tarihli arşiv (/YYYYMMDD/WXO-DD/model_gdps/15km/{HH}/) üzerinden +240h tamamlanmış en yeni
-    00Z veya 12Z GDPS run'ını bulur ve mevcut değişken dosya adlarını otomatik keşfeder.
-    """
     now = datetime.now(timezone.utc)
     base_hour = 12 if now.hour >= 12 else 0
     latest_candidate = now.replace(hour=base_hour, minute=0, second=0, microsecond=0)
@@ -115,11 +110,7 @@ def detect_latest_completed_run() -> tuple[datetime, str, dict[str, str]]:
         if len(files_240) < 10:
             continue
 
-        # 000 ve 006 klasörlerinden tam dosya adı şablonlarını keşfet
-        files_000 = _list_grib_files(f"{base_dir}/000/")
-        files_006 = _list_grib_files(f"{base_dir}/006/")
-        sample_files = files_006 + files_000
-
+        sample_files = _list_grib_files(f"{base_dir}/006/") + _list_grib_files(f"{base_dir}/000/")
         token_to_template: dict[str, str] = {}
         prefix = f"{ymd}T{hh}Z_MSC_GDPS_"
         for fn in sample_files:
@@ -137,7 +128,10 @@ def detect_latest_completed_run() -> tuple[datetime, str, dict[str, str]]:
                     break
 
         if {"t2m", "mslp", "t850"}.issubset(discovered.keys()):
-            print(f"[GEM 0.15°] Run: {run_dt.strftime('%Y-%m-%d %H:%M UTC')} | Bulunan alanlar ({len(discovered)}): {sorted(discovered.keys())}", flush=True)
+            print(
+                f"[GEM 0.15°] Run: {run_dt.strftime('%Y-%m-%d %H:%M UTC')} | Alanlar ({len(discovered)}): {sorted(discovered.keys())}",
+                flush=True,
+            )
             return run_dt, base_dir, discovered
 
     raise RuntimeError("ECCC GEM GDPS 0.15° (+240h) tamamlanmis run bulunamadi.")
@@ -199,11 +193,10 @@ def fetch_step(base_dir: str, templates: dict[str, str], step: int) -> tuple[int
 
     def _get_one(k: str):
         fname = templates[k].format(step3=step3)
-        raw = _http_get(f"{base_dir}/{step3}/{fname}")
-        return k, raw
+        return k, _http_get(f"{base_dir}/{step3}/{fname}")
 
     raw_results: list[tuple[str, bytes | None]] = []
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=8) as pool:
         futs = [pool.submit(_get_one, k) for k in keys_for_step]
         for f in futs:
             raw_results.append(f.result())
@@ -239,7 +232,7 @@ def main():
     stations = build_station_catalog()
     n_st = len(stations)
     n_steps = len(STATION_STEPS)
-    print(f"[GEM 0.15°] Katalog hazir: {n_st} konum (TR + EU)", flush=True)
+    print(f"[GEM 0.15°] Katalog: {n_st} konum | {n_steps} istasyon adimi | {len(MAP_STEPS)} harita adimi", flush=True)
 
     var_names = [
         "t2m", "td2m", "rh2m", "mslp", "precip", "w10", "wdir10", "gust10", "tcc", "swrad",
@@ -253,11 +246,10 @@ def main():
     tp_cum_cache: dict[int, np.ndarray] = {}
     prev_tp_grid = None
     prev_sw_grid = None
-    prev_step = 0
+    prev_sw_step = 0
     map_upload_queue: list[tuple[str, str, str, int]] = []
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        # Her adım kendi içinde 6 iş parçacığıyla indiği için 2 adımı paralel yürüt (toplam ~12 eşzamanlı istek)
         batch_size = 2
         for start in range(0, n_steps, batch_size):
             batch_indices = list(range(start, min(start + batch_size, n_steps)))
@@ -266,13 +258,18 @@ def main():
                 results = [f.result() for f in futs]
 
             for step_idx, (step, crop_cache, fields) in zip(batch_indices, results):
-                if regridders is None:
+                if not fields:
+                    continue
+
+                if regridders is None and "lats" in crop_cache:
                     lats, lons = crop_cache["lats"], crop_cache["lons"]
                     regridders = {
                         name: RegularLatLonRegridder(lats, lons, cfg["bbox"], cfg["width"], cfg["height"])
                         for name, cfg in DOMAINS.items()
                     }
                     sampler = RegularGridStationSampler(lats, lons, stations)
+                    prev_tp_grid = np.zeros((len(lats), len(lons)), dtype=np.float32)
+                    prev_sw_grid = np.zeros((len(lats), len(lons)), dtype=np.float32)
                     print(f"[GEM 0.15°] Kirpilmis izgaralar hazir: {len(lats)}x{len(lons)}", flush=True)
 
                 if step == 0 and "orog" in fields:
@@ -281,76 +278,69 @@ def main():
                         orog_arr = orog_arr / 9.80665
                     model_elev_m = sampler.sample(orog_arr).astype(np.float32)
 
-                t2m_c = _to_celsius(fields["t2m"][0])
-                mslp_raw = fields["mslp"][0]
-                mslp_hpa = mslp_raw / 100.0 if float(np.nanmedian(mslp_raw)) > 5000.0 else mslp_raw
+                t2m_c = _to_celsius(fields["t2m"][0]) if "t2m" in fields else None
+                mslp_hpa = None
+                if "mslp" in fields:
+                    mslp_raw = fields["mslp"][0]
+                    mslp_hpa = mslp_raw / 100.0 if float(np.nanmedian(mslp_raw)) > 5000.0 else mslp_raw
 
-                # Nem / Çiğ Noktası (biri eksikse diğerinden türet)
-                if "td2m" in fields and "rh2m" in fields:
-                    td2m_c = _to_celsius(fields["td2m"][0])
-                    rh2m = np.clip(fields["rh2m"][0], 0.0, 100.0)
-                elif "td2m" in fields:
-                    td2m_c = _to_celsius(fields["td2m"][0])
-                    rh2m = _compute_rh(t2m_c, td2m_c)
-                elif "rh2m" in fields:
-                    rh2m = np.clip(fields["rh2m"][0], 0.0, 100.0)
-                    td2m_c = _compute_td(t2m_c, rh2m)
-                else:
-                    td2m_c = np.full_like(t2m_c, np.nan)
-                    rh2m = np.full_like(t2m_c, np.nan)
+                td2m_c = rh2m = None
+                if t2m_c is not None:
+                    if "td2m" in fields and "rh2m" in fields:
+                        td2m_c = _to_celsius(fields["td2m"][0])
+                        rh2m = np.clip(fields["rh2m"][0], 0.0, 100.0)
+                    elif "td2m" in fields:
+                        td2m_c = _to_celsius(fields["td2m"][0])
+                        rh2m = _compute_rh(t2m_c, td2m_c)
+                    elif "rh2m" in fields:
+                        rh2m = np.clip(fields["rh2m"][0], 0.0, 100.0)
+                        td2m_c = _compute_td(t2m_c, rh2m)
 
-                # 10m Rüzgar (U/V veya Speed/Dir)
                 if "u10" in fields and "v10" in fields:
                     u10, v10 = fields["u10"][0], fields["v10"][0]
-                    w10_kmh = np.hypot(u10, v10) * 3.6
-                    wdir10 = (np.rad2deg(np.arctan2(-u10, -v10)) + 360.0) % 360.0
+                    series_by_var["w10"][step_idx] = sampler.sample(np.hypot(u10, v10) * 3.6)
+                    series_by_var["wdir10"][step_idx] = sampler.sample((np.rad2deg(np.arctan2(-u10, -v10)) + 360.0) % 360.0)
                 elif "w10" in fields:
-                    w10_kmh = fields["w10"][0] * 3.6
-                    wdir10 = fields["wdir10"][0] if "wdir10" in fields else np.full_like(t2m_c, np.nan)
-                else:
-                    w10_kmh = np.full_like(t2m_c, np.nan)
-                    wdir10 = np.full_like(t2m_c, np.nan)
+                    series_by_var["w10"][step_idx] = sampler.sample(fields["w10"][0] * 3.6)
+                    if "wdir10" in fields:
+                        series_by_var["wdir10"][step_idx] = sampler.sample(fields["wdir10"][0])
 
-                # Birikimli yağış (GDPS PT000H'den itibaren toplam kg/m^2 = mm)
                 if step == 0:
-                    tp_cum = np.zeros_like(t2m_c)
-                    step_prec = np.zeros_like(t2m_c)
-                    swrad = np.zeros_like(t2m_c)
-                    prev_sw_grid = np.zeros_like(t2m_c)
+                    tp_cum = np.zeros_like(prev_tp_grid)
+                    series_by_var["precip"][step_idx] = 0.0
+                    series_by_var["swrad"][step_idx] = 0.0
                 else:
                     if "precip" in fields:
                         p_arr, p_u = fields["precip"]
                         tp_cum = p_arr * 1000.0 if p_u == "m" else p_arr
                         step_prec = np.maximum(0.0, tp_cum - prev_tp_grid)
+                        prev_tp_grid = tp_cum
+                        series_by_var["precip"][step_idx] = sampler.sample(step_prec)
                     else:
-                        tp_cum = prev_tp_grid.copy()
-                        step_prec = np.zeros_like(t2m_c)
+                        tp_cum = prev_tp_grid
 
                     if "swrad" in fields:
                         sw_arr, sw_u = fields["swrad"]
                         if "J" in sw_u or float(np.nanmax(sw_arr)) > 5000.0:
-                            dt_sec = max(1, (step - prev_step) * 3600)
+                            dt_sec = max(1, (step - prev_sw_step) * 3600)
                             swrad = np.maximum(0.0, (sw_arr - prev_sw_grid) / dt_sec)
                             prev_sw_grid = sw_arr
+                            prev_sw_step = step
                         else:
                             swrad = np.maximum(0.0, sw_arr)
-                    else:
-                        swrad = np.full_like(t2m_c, np.nan)
+                        series_by_var["swrad"][step_idx] = sampler.sample(swrad)
 
-                prev_tp_grid = tp_cum
-                prev_step = step
                 if step in MAP_STEPS:
                     tp_cum_cache[step] = tp_cum.copy()
 
-                # İstasyonları örnekle
-                series_by_var["t2m"][step_idx] = sampler.sample(t2m_c)
-                series_by_var["td2m"][step_idx] = sampler.sample(td2m_c)
-                series_by_var["rh2m"][step_idx] = sampler.sample(rh2m)
-                series_by_var["mslp"][step_idx] = sampler.sample(mslp_hpa)
-                series_by_var["precip"][step_idx] = sampler.sample(step_prec)
-                series_by_var["w10"][step_idx] = sampler.sample(w10_kmh)
-                series_by_var["wdir10"][step_idx] = sampler.sample(wdir10)
-                series_by_var["swrad"][step_idx] = sampler.sample(swrad)
+                if t2m_c is not None:
+                    series_by_var["t2m"][step_idx] = sampler.sample(t2m_c)
+                if td2m_c is not None:
+                    series_by_var["td2m"][step_idx] = sampler.sample(td2m_c)
+                if rh2m is not None:
+                    series_by_var["rh2m"][step_idx] = sampler.sample(rh2m)
+                if mslp_hpa is not None:
+                    series_by_var["mslp"][step_idx] = sampler.sample(mslp_hpa)
                 if "gust10" in fields:
                     series_by_var["gust10"][step_idx] = sampler.sample(fields["gust10"][0] * 3.6)
                 if "tcc" in fields:
@@ -370,9 +360,8 @@ def main():
                     if f"rh{lv}" in fields:
                         series_by_var[f"rh{lv}"][step_idx] = sampler.sample(np.clip(fields[f"rh{lv}"][0], 0.0, 100.0))
 
-                # Harita çizimi
                 if step in MAP_STEPS:
-                    t850_c = _to_celsius(fields["t850"][0])
+                    t850_c = _to_celsius(fields["t850"][0]) if "t850" in fields else None
                     gh500_m = None
                     if "gh500" in fields:
                         gh_arr, gh_u = fields["gh500"]
@@ -385,17 +374,20 @@ def main():
                     for dom_name, reg in regridders.items():
                         prefix = f"v1/maps/gem_015/{run_id}/{dom_name}"
 
-                        p_t850 = os.path.join(tmpdir, f"{dom_name}_t850_f{step:03d}.webp")
-                        colorize_to_webp(reg.apply(t850_c), "t850", p_t850)
-                        map_upload_queue.append((p_t850, f"{prefix}/t850_f{step:03d}.webp", "image/webp", 21600))
+                        if t850_c is not None:
+                            p_t850 = os.path.join(tmpdir, f"{dom_name}_t850_f{step:03d}.webp")
+                            colorize_to_webp(reg.apply(t850_c), "t850", p_t850)
+                            map_upload_queue.append((p_t850, f"{prefix}/t850_f{step:03d}.webp", "image/webp", 21600))
 
-                        p_t2m = os.path.join(tmpdir, f"{dom_name}_t2m_f{step:03d}.webp")
-                        colorize_to_webp(reg.apply(t2m_c), "t2m", p_t2m)
-                        map_upload_queue.append((p_t2m, f"{prefix}/t2m_f{step:03d}.webp", "image/webp", 21600))
+                        if t2m_c is not None:
+                            p_t2m = os.path.join(tmpdir, f"{dom_name}_t2m_f{step:03d}.webp")
+                            colorize_to_webp(reg.apply(t2m_c), "t2m", p_t2m)
+                            map_upload_queue.append((p_t2m, f"{prefix}/t2m_f{step:03d}.webp", "image/webp", 21600))
 
-                        p_mslp = os.path.join(tmpdir, f"{dom_name}_mslp_f{step:03d}.geojson")
-                        export_contours_geojson(reg.apply(mslp_hpa), reg.lons, reg.lats, p_mslp, step=4, prop_name="hpa")
-                        map_upload_queue.append((p_mslp, f"{prefix}/mslp_f{step:03d}.geojson", "application/geo+json", 21600))
+                        if mslp_hpa is not None:
+                            p_mslp = os.path.join(tmpdir, f"{dom_name}_mslp_f{step:03d}.geojson")
+                            export_contours_geojson(reg.apply(mslp_hpa), reg.lons, reg.lats, p_mslp, step=4, prop_name="hpa")
+                            map_upload_queue.append((p_mslp, f"{prefix}/mslp_f{step:03d}.geojson", "application/geo+json", 21600))
 
                         if gh500_m is not None:
                             p_z500 = os.path.join(tmpdir, f"{dom_name}_z500_f{step:03d}.geojson")
@@ -410,7 +402,8 @@ def main():
                     for old_k in [k for k in tp_cum_cache if k < step - 24]:
                         del tp_cum_cache[old_k]
 
-            print(f"[GEM 0.15°] Adim +{STATION_STEPS[batch_indices[-1]]:03d}h tamamlandi.", flush=True)
+                if step % 12 == 0:
+                    print(f"[GEM 0.15°] +{step:03d}h tamamlandi.", flush=True)
 
         print(f"[GEM 0.15°] {len(map_upload_queue)} harita dosyasi R2'ye yukleniyor...", flush=True)
         upload_files_parallel(map_upload_queue, max_workers=12)
@@ -434,6 +427,7 @@ def main():
         "label": "ECCC GEM GDPS 0.15° (~15 km)",
         "runIso": run_iso,
         "runId": run_id,
+        "maxStepHours": 240,
         "updatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "domains": {
             k: {"bbox": v["bbox"], "crs": "EPSG:3857", "width": v["width"], "height": v["height"]}
@@ -452,7 +446,7 @@ def main():
         "attribution": "ECCC MSC Open Data & GeoNames (CC BY 4.0)",
     }
     upload_json("v1/manifests/gem_015.json", manifest, max_age=300)
-    print(f"[GEM 0.15°] TAMAMLANDI! ({station_meta['stationCount']} nokta, {station_meta['groupCount']} grup)", flush=True)
+    print(f"[GEM 0.15°] TAMAMLANDI! (+240h, {station_meta['stationCount']} nokta)", flush=True)
 
 
 if __name__ == "__main__":
