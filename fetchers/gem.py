@@ -50,7 +50,13 @@ VAR_PATTERNS = {
     "w10": [r"^WindSpeed_AGL-10m$", r"^WIND_TGL_10$"],
     "wdir10": [r"^WindDir_AGL-10m$", r"^WDIR_TGL_10$"],
     "gust10": [r"^WindGust.*_AGL-10m$", r"^.*Gust.*_Sfc$", r"^GUST_.*$"],
-    "precip": [r"^TotalPrecip.*_Sfc$", r"^PrecipAccum.*_Sfc$", r"^APCP_SFC_0$"],
+    "precip": [
+        r"^Total[-_]?Precip.*_Sfc$",
+        r"^Precip[-_]?Accum.*_Sfc$",
+        r"^Accum[-_]?Precip.*_Sfc$",
+        r"^Precip.*_Sfc$",
+        r"^APCP_SFC_0$",
+    ],
     "tcc": [r"^TotalCloudCover.*$", r"^CloudCover.*_Sfc$", r"^TCDC_SFC_0$"],
     "swrad": [r"^DownwardShortWave.*$", r"^Solar.*_Sfc$", r"^DSWRF_SFC_0$"],
     "orog": [r"^GeopotentialHeight_Sfc$", r"^SurfaceGeo.*$", r"^HGT_SFC_0$"],
@@ -134,6 +140,9 @@ def detect_latest_completed_run() -> tuple[datetime, str, dict[str, str]]:
                 f"[GEM 0.15°] Run: {run_dt.strftime('%Y-%m-%d %H:%M UTC')} | Alanlar ({len(discovered)}): {sorted(discovered.keys())}",
                 flush=True,
             )
+            if "precip" not in discovered:
+                cand = [t for t in token_to_template if any(w in t.lower() for w in ("precip", "apcp", "rain", "pr"))]
+                print(f"[GEM 0.15°] UYARI: precip bulunamadi. Aday tokenlar: {cand}", flush=True)
             return run_dt, base_dir, discovered
 
     raise RuntimeError("ECCC GEM GDPS 0.15° (+240h) tamamlanmis run bulunamadi.")
