@@ -1,6 +1,8 @@
 import os
 import re
 import tempfile
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
@@ -27,13 +29,20 @@ DOMAINS = {
     "eu": {"bbox": [-12.0, 32.0, 48.0, 66.0], "width": 1200, "height": 960},
 }
 
-# 0-72s: 3 saatlik | 78-120s: 6 saatlik (toplam 33 adım = 5 gün)
-STATION_STEPS = list(range(0, 73, 3)) + list(range(78, 121, 6))
-MAP_STEPS = {0, 6, 12, 18, 24, 30, 36, 42, 48, 54, 60, 66, 72, 84, 96, 108, 120}
+# Tam vade: 0-78s saatlik (79 adım) + 81-120s 3 saatlik (14 adım) = 93 adım
+STATION_STEPS = list(range(0, 79, 1)) + list(range(81, 121, 3))
+MAP_STEPS = set(range(0, 49, 3)) | set(range(54, 121, 6))
 PL_LEVELS = (925, 850, 700, 500)
 
-SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": "Kriyomet-Pipeline/2.0 (CC-BY-4.0 DWD Open Data)"})
+_THREAD_LOCAL = threading.local()
+
+
+def _get_session() -> requests.Session:
+    if not hasattr(_THREAD_LOCAL, "session"):
+        s = requests.Session()
+        s.headers.update({"User-Agent": "Kriyomet-Pipeline/2.1 (CC-BY-4.0 DWD Open Data)"})
+        _THREAD_LOCAL.session = s
+    return _THREAD_LOCAL.session
 
 
 def _single_url(param: str, run_enc: str, hour: int) -> str:
@@ -45,7 +54,8 @@ def _pressure_url(param: str, hpa: int, run_enc: str, hour: int) -> str:
 
 
 def detect_latest_completed_run() -> tuple[str, str]:
-    resp = SESSION.get(f"{BASE_URL}/p/T_2M/r/", timeout=30)
+    sess = _get_session()
+    resp = sess.get(f"{BASE_URL}/p/T_2M/r/", timeout=30)
     resp.raise_for_status()
 
     matches = re.findall(r'(\d{4}-\d{2}-\d{2}T(?:00|06|12|18)(?::|%3A)00)/', resp.text)
@@ -53,7 +63,7 @@ def detect_latest_completed_run() -> tuple[str, str]:
 
     for run_iso in unique_runs:
         run_enc = run_iso.replace(":", "%3A")
-        head = SESSION.head(_single_url("T_2M", run_enc, 120), timeout=15)
+        head = sess.head(_single_url("T_2M", run_enc, 120), timeout=15)
         if head.status_code == 200:
             run_id = run_iso.replace("-", "").replace("T", "_").replace(":00", "z")
             return run_iso, run_id
@@ -62,17 +72,33 @@ def detect_latest_completed_run() -> tuple[str, str]:
 
 
 def fetch_grib_values(url: str, optional: bool = False) -> np.ndarray | None:
-    try:
-        resp = SESSION.get(url, timeout=45)
-        if optional and resp.status_code == 404:
-            return None
-        resp.raise_for_status()
-    except requests.RequestException:
+    sess = _get_session()
+    content = None
+    for attempt in range(4):
+        try:
+            resp = sess.get(url, timeout=45)
+            if resp.status_code == 200:
+                content = resp.content
+                break
+            if optional and resp.status_code == 404:
+                return None
+            if resp.status_code in (429, 500, 502, 503, 504):
+                time.sleep(2 ** attempt)
+                continue
+            resp.raise_for_status()
+        except requests.RequestException:
+            if attempt == 3:
+                if optional:
+                    return None
+                raise
+            time.sleep(2 ** attempt)
+
+    if content is None:
         if optional:
             return None
-        raise
+        raise RuntimeError(f"Indirme basarisiz: {url}")
 
-    gid = eccodes.codes_new_from_message(resp.content)
+    gid = eccodes.codes_new_from_message(content)
     try:
         vals = eccodes.codes_get_values(gid).astype(np.float32)
         if eccodes.codes_get(gid, "bitmapPresent") == 1:
@@ -135,7 +161,7 @@ def main():
     sampler = IcosahedralStationSampler(clat, clon, stations)
     n_st = len(stations)
     n_steps = len(STATION_STEPS)
-    print(f"[ICON-EU] Grid: {clat.size:,} hucre | Katalog: {n_st} konum", flush=True)
+    print(f"[ICON-EU] Grid: {clat.size:,} hucre | {n_st} konum | {n_steps} istasyon adimi | {len(MAP_STEPS)} harita adimi", flush=True)
 
     var_names = [
         "t2m", "td2m", "rh2m", "mslp", "precip", "w10", "wdir10", "gust10", "tcc", "swrad",
@@ -151,111 +177,112 @@ def main():
     map_upload_queue: list[tuple[str, str, str, int]] = []
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        for step_idx, h in enumerate(STATION_STEPS):
-            _, fields = fetch_step_bundle(run_enc, h)
+        batch_size = 2
+        for start in range(0, n_steps, batch_size):
+            batch_indices = list(range(start, min(start + batch_size, n_steps)))
+            with ThreadPoolExecutor(max_workers=batch_size) as pool:
+                futs = [pool.submit(fetch_step_bundle, run_enc, STATION_STEPS[i]) for i in batch_indices]
+                results = [f.result() for f in futs]
 
-            if h == 0 and "orog" in fields:
-                model_elev_m = sampler.sample(fields["orog"]).astype(np.float32)
+            for step_idx, (h, fields) in zip(batch_indices, results):
+                if h == 0 and "orog" in fields:
+                    model_elev_m = sampler.sample(fields["orog"]).astype(np.float32)
 
-            t2m_c = fields["t2m"] - 273.15
-            mslp_hpa = fields["mslp"] / 100.0
-            u10, v10 = fields["u10"], fields["v10"]
-            w10_kmh = np.hypot(u10, v10) * 3.6
-            wdir10 = (np.rad2deg(np.arctan2(-u10, -v10)) + 360.0) % 360.0
+                t2m_c = fields["t2m"] - 273.15
+                mslp_hpa = fields["mslp"] / 100.0
+                u10, v10 = fields["u10"], fields["v10"]
+                w10_kmh = np.hypot(u10, v10) * 3.6
+                wdir10 = (np.rad2deg(np.arctan2(-u10, -v10)) + 360.0) % 360.0
 
-            if "td2m" in fields:
-                td2m_c = fields["td2m"] - 273.15
-            else:
-                td2m_c = np.full_like(t2m_c, np.nan)
-
-            if "rh2m" in fields:
-                rh2m = np.clip(fields["rh2m"], 0.0, 100.0)
-            elif "td2m" in fields:
-                rh2m = np.clip(
-                    100.0 * np.exp((17.625 * td2m_c) / (243.04 + td2m_c) - (17.625 * t2m_c) / (243.04 + t2m_c)),
-                    0.0, 100.0,
-                )
-            else:
-                rh2m = np.full_like(t2m_c, np.nan)
-
-            if h == 0:
-                tp_cum = np.zeros_like(t2m_c)
-                step_prec = np.zeros_like(t2m_c)
-                swrad = np.zeros_like(t2m_c)
-            else:
-                tp_cum = np.maximum(0.0, fields["precip"])
-                step_prec = np.maximum(0.0, tp_cum - prev_tp)
-                if "swrad" in fields:
-                    dt_h = max(1, h - prev_step)
-                    swrad = np.maximum(0.0, (h * fields["swrad"] - prev_step * prev_asob) / dt_h)
-                    prev_asob = fields["swrad"]
+                td2m_c = fields["td2m"] - 273.15 if "td2m" in fields else np.full_like(t2m_c, np.nan)
+                if "rh2m" in fields:
+                    rh2m = np.clip(fields["rh2m"], 0.0, 100.0)
+                elif "td2m" in fields:
+                    rh2m = np.clip(
+                        100.0 * np.exp((17.625 * td2m_c) / (243.04 + td2m_c) - (17.625 * t2m_c) / (243.04 + t2m_c)),
+                        0.0, 100.0,
+                    )
                 else:
-                    swrad = np.full_like(t2m_c, np.nan)
+                    rh2m = np.full_like(t2m_c, np.nan)
 
-            prev_tp = tp_cum
-            prev_step = h
-            if h in MAP_STEPS:
-                tp_cum_cache[h] = tp_cum.copy()
+                if h == 0:
+                    tp_cum = np.zeros_like(t2m_c)
+                    step_prec = np.zeros_like(t2m_c)
+                    swrad = np.zeros_like(t2m_c)
+                else:
+                    tp_cum = np.maximum(0.0, fields["precip"])
+                    step_prec = np.maximum(0.0, tp_cum - prev_tp)
+                    if "swrad" in fields:
+                        dt_h = max(1, h - prev_step)
+                        swrad = np.maximum(0.0, (h * fields["swrad"] - prev_step * prev_asob) / dt_h)
+                        prev_asob = fields["swrad"]
+                    else:
+                        swrad = np.full_like(t2m_c, np.nan)
 
-            series_by_var["t2m"][step_idx] = sampler.sample(t2m_c)
-            series_by_var["td2m"][step_idx] = sampler.sample(td2m_c)
-            series_by_var["rh2m"][step_idx] = sampler.sample(rh2m)
-            series_by_var["mslp"][step_idx] = sampler.sample(mslp_hpa)
-            series_by_var["precip"][step_idx] = sampler.sample(step_prec)
-            series_by_var["w10"][step_idx] = sampler.sample(w10_kmh)
-            series_by_var["wdir10"][step_idx] = sampler.sample(wdir10)
-            series_by_var["swrad"][step_idx] = sampler.sample(swrad)
-            if "gust10" in fields:
-                series_by_var["gust10"][step_idx] = sampler.sample(fields["gust10"] * 3.6)
-            if "tcc" in fields:
-                series_by_var["tcc"][step_idx] = sampler.sample(np.clip(fields["tcc"], 0.0, 100.0))
+                prev_tp = tp_cum
+                prev_step = h
+                if h in MAP_STEPS:
+                    tp_cum_cache[h] = tp_cum.copy()
 
-            for lv in PL_LEVELS:
-                if f"t{lv}" in fields:
-                    series_by_var[f"t{lv}"][step_idx] = sampler.sample(fields[f"t{lv}"] - 273.15)
-                if f"gh{lv}" in fields:
-                    series_by_var[f"gh{lv}"][step_idx] = sampler.sample(fields[f"gh{lv}"] / 9.80665)
-            for lv in (850, 700):
-                if f"rh{lv}" in fields:
-                    series_by_var[f"rh{lv}"][step_idx] = sampler.sample(np.clip(fields[f"rh{lv}"], 0.0, 100.0))
+                series_by_var["t2m"][step_idx] = sampler.sample(t2m_c)
+                series_by_var["td2m"][step_idx] = sampler.sample(td2m_c)
+                series_by_var["rh2m"][step_idx] = sampler.sample(rh2m)
+                series_by_var["mslp"][step_idx] = sampler.sample(mslp_hpa)
+                series_by_var["precip"][step_idx] = sampler.sample(step_prec)
+                series_by_var["w10"][step_idx] = sampler.sample(w10_kmh)
+                series_by_var["wdir10"][step_idx] = sampler.sample(wdir10)
+                series_by_var["swrad"][step_idx] = sampler.sample(swrad)
+                if "gust10" in fields:
+                    series_by_var["gust10"][step_idx] = sampler.sample(fields["gust10"] * 3.6)
+                if "tcc" in fields:
+                    series_by_var["tcc"][step_idx] = sampler.sample(np.clip(fields["tcc"], 0.0, 100.0))
 
-            if h in MAP_STEPS:
-                t850_c = fields["t850"] - 273.15
-                gh500_m = fields["gh500"] / 9.80665 if "gh500" in fields else None
-                precip_24h = None
-                if h >= 24 and (h - 24) in tp_cum_cache:
-                    precip_24h = np.maximum(0.0, tp_cum_cache[h] - tp_cum_cache[h - 24])
+                for lv in PL_LEVELS:
+                    if f"t{lv}" in fields:
+                        series_by_var[f"t{lv}"][step_idx] = sampler.sample(fields[f"t{lv}"] - 273.15)
+                    if f"gh{lv}" in fields:
+                        series_by_var[f"gh{lv}"][step_idx] = sampler.sample(fields[f"gh{lv}"] / 9.80665)
+                for lv in (850, 700):
+                    if f"rh{lv}" in fields:
+                        series_by_var[f"rh{lv}"][step_idx] = sampler.sample(np.clip(fields[f"rh{lv}"], 0.0, 100.0))
 
-                for dom_name, reg in regridders.items():
-                    prefix = f"v1/maps/icon_eu/{run_id}/{dom_name}"
+                if h in MAP_STEPS:
+                    t850_c = fields["t850"] - 273.15
+                    gh500_m = fields["gh500"] / 9.80665 if "gh500" in fields else None
+                    precip_24h = None
+                    if h >= 24 and (h - 24) in tp_cum_cache:
+                        precip_24h = np.maximum(0.0, tp_cum_cache[h] - tp_cum_cache[h - 24])
 
-                    p_t850 = os.path.join(tmpdir, f"{dom_name}_t850_f{h:03d}.webp")
-                    colorize_to_webp(reg.apply(t850_c), "t850", p_t850)
-                    map_upload_queue.append((p_t850, f"{prefix}/t850_f{h:03d}.webp", "image/webp", 21600))
+                    for dom_name, reg in regridders.items():
+                        prefix = f"v1/maps/icon_eu/{run_id}/{dom_name}"
 
-                    p_t2m = os.path.join(tmpdir, f"{dom_name}_t2m_f{h:03d}.webp")
-                    colorize_to_webp(reg.apply(t2m_c), "t2m", p_t2m)
-                    map_upload_queue.append((p_t2m, f"{prefix}/t2m_f{h:03d}.webp", "image/webp", 21600))
+                        p_t850 = os.path.join(tmpdir, f"{dom_name}_t850_f{h:03d}.webp")
+                        colorize_to_webp(reg.apply(t850_c), "t850", p_t850)
+                        map_upload_queue.append((p_t850, f"{prefix}/t850_f{h:03d}.webp", "image/webp", 21600))
 
-                    p_mslp = os.path.join(tmpdir, f"{dom_name}_mslp_f{h:03d}.geojson")
-                    export_contours_geojson(reg.apply(mslp_hpa), reg.lons, reg.lats, p_mslp, step=4, prop_name="hpa")
-                    map_upload_queue.append((p_mslp, f"{prefix}/mslp_f{h:03d}.geojson", "application/geo+json", 21600))
+                        p_t2m = os.path.join(tmpdir, f"{dom_name}_t2m_f{h:03d}.webp")
+                        colorize_to_webp(reg.apply(t2m_c), "t2m", p_t2m)
+                        map_upload_queue.append((p_t2m, f"{prefix}/t2m_f{h:03d}.webp", "image/webp", 21600))
 
-                    if gh500_m is not None:
-                        p_z500 = os.path.join(tmpdir, f"{dom_name}_z500_f{h:03d}.geojson")
-                        export_contours_geojson(reg.apply(gh500_m / 10.0), reg.lons, reg.lats, p_z500, step=4, prop_name="dam")
-                        map_upload_queue.append((p_z500, f"{prefix}/z500_f{h:03d}.geojson", "application/geo+json", 21600))
+                        p_mslp = os.path.join(tmpdir, f"{dom_name}_mslp_f{h:03d}.geojson")
+                        export_contours_geojson(reg.apply(mslp_hpa), reg.lons, reg.lats, p_mslp, step=4, prop_name="hpa")
+                        map_upload_queue.append((p_mslp, f"{prefix}/mslp_f{h:03d}.geojson", "application/geo+json", 21600))
 
-                    if precip_24h is not None:
-                        p_prec = os.path.join(tmpdir, f"{dom_name}_precip_24h_f{h:03d}.webp")
-                        colorize_to_webp(reg.apply(precip_24h), "precip_24h", p_prec)
-                        map_upload_queue.append((p_prec, f"{prefix}/precip_24h_f{h:03d}.webp", "image/webp", 21600))
+                        if gh500_m is not None:
+                            p_z500 = os.path.join(tmpdir, f"{dom_name}_z500_f{h:03d}.geojson")
+                            export_contours_geojson(reg.apply(gh500_m / 10.0), reg.lons, reg.lats, p_z500, step=4, prop_name="dam")
+                            map_upload_queue.append((p_z500, f"{prefix}/z500_f{h:03d}.geojson", "application/geo+json", 21600))
 
-                for old_k in [k for k in tp_cum_cache if k < h - 24]:
-                    del tp_cum_cache[old_k]
+                        if precip_24h is not None:
+                            p_prec = os.path.join(tmpdir, f"{dom_name}_precip_24h_f{h:03d}.webp")
+                            colorize_to_webp(reg.apply(precip_24h), "precip_24h", p_prec)
+                            map_upload_queue.append((p_prec, f"{prefix}/precip_24h_f{h:03d}.webp", "image/webp", 21600))
 
-            if h % 12 == 0:
-                print(f"[ICON-EU] +{h:03d}h tamamlandi.", flush=True)
+                    for old_k in [k for k in tp_cum_cache if k < h - 24]:
+                        del tp_cum_cache[old_k]
+
+                if h % 12 == 0:
+                    print(f"[ICON-EU] +{h:03d}h tamamlandi.", flush=True)
 
         print(f"[ICON-EU] {len(map_upload_queue)} harita dosyasi R2'ye yukleniyor...", flush=True)
         upload_files_parallel(map_upload_queue, max_workers=12)
@@ -279,6 +306,7 @@ def main():
         "label": "DWD ICON-EU (~6.5 km)",
         "runIso": f"{run_iso}:00Z",
         "runId": run_id,
+        "maxStepHours": 120,
         "updatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "domains": {
             k: {"bbox": v["bbox"], "crs": "EPSG:3857", "width": v["width"], "height": v["height"]}
@@ -297,7 +325,7 @@ def main():
         "attribution": "DWD Open Data (CC BY 4.0) & GeoNames (CC BY 4.0)",
     }
     upload_json("v1/manifests/icon_eu.json", manifest, max_age=300)
-    print(f"[ICON-EU] TAMAMLANDI! ({station_meta['stationCount']} nokta, {station_meta['groupCount']} grup)", flush=True)
+    print(f"[ICON-EU] TAMAMLANDI! (+120h, {station_meta['stationCount']} nokta)", flush=True)
 
 
 if __name__ == "__main__":
