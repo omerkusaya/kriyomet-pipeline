@@ -13,8 +13,10 @@ import requests
 from core.r2 import upload_files_parallel, upload_json
 from core.render import (
     IcosahedralRegridder,
-    colorize_to_webp,
-    export_contours_geojson,
+    build_manifest_layers,
+    compute_snow_level_m,
+    compute_snow_step_cm,
+    render_step_maps,
 )
 from core.stations import (
     IcosahedralStationSampler,
@@ -171,6 +173,9 @@ def main():
     model_elev_m = np.full(n_st, np.nan, dtype=np.float32)
 
     tp_cum_cache: dict[int, np.ndarray] = {}
+    snow_cum_cache: dict[int, np.ndarray] = {}
+    snow_cum = np.zeros_like(clat, dtype=np.float32)
+    orog_grid = None
     prev_tp = np.zeros_like(clat, dtype=np.float32)
     prev_asob = np.zeros_like(clat, dtype=np.float32)
     prev_step = 0
@@ -187,6 +192,7 @@ def main():
             for step_idx, (h, fields) in zip(batch_indices, results):
                 if h == 0 and "orog" in fields:
                     model_elev_m = sampler.sample(fields["orog"]).astype(np.float32)
+                    orog_grid = fields["orog"]
 
                 t2m_c = fields["t2m"] - 273.15
                 mslp_hpa = fields["mslp"] / 100.0
@@ -212,6 +218,8 @@ def main():
                 else:
                     tp_cum = np.maximum(0.0, fields["precip"])
                     step_prec = np.maximum(0.0, tp_cum - prev_tp)
+                    t_lv_list = [fields[f"t{lv}"] - 273.15 if f"t{lv}" in fields else None for lv in (925, 850, 700, 500)]
+                    snow_cum = snow_cum + compute_snow_step_cm(step_prec, t2m_c, rh2m, w10_kmh, t_lv_list)
                     if "swrad" in fields:
                         dt_h = max(1, h - prev_step)
                         swrad = np.maximum(0.0, (h * fields["swrad"] - prev_step * prev_asob) / dt_h)
@@ -223,6 +231,7 @@ def main():
                 prev_step = h
                 if h in MAP_STEPS:
                     tp_cum_cache[h] = tp_cum.copy()
+                    snow_cum_cache[h] = snow_cum.copy()
 
                 series_by_var["t2m"][step_idx] = sampler.sample(t2m_c)
                 series_by_var["td2m"][step_idx] = sampler.sample(td2m_c)
@@ -248,38 +257,26 @@ def main():
 
                 if h in MAP_STEPS:
                     t850_c = fields["t850"] - 273.15
-                    gh500_m = fields["gh500"] / 9.80665 if "gh500" in fields else None
-                    precip_24h = None
-                    if h >= 24 and (h - 24) in tp_cum_cache:
-                        precip_24h = np.maximum(0.0, tp_cum_cache[h] - tp_cum_cache[h - 24])
-
-                    for dom_name, reg in regridders.items():
-                        prefix = f"v1/maps/icon_eu/{run_id}/{dom_name}"
-
-                        p_t850 = os.path.join(tmpdir, f"{dom_name}_t850_f{h:03d}.webp")
-                        colorize_to_webp(reg.apply(t850_c), "t850", p_t850)
-                        map_upload_queue.append((p_t850, f"{prefix}/t850_f{h:03d}.webp", "image/webp", 21600))
-
-                        p_t2m = os.path.join(tmpdir, f"{dom_name}_t2m_f{h:03d}.webp")
-                        colorize_to_webp(reg.apply(t2m_c), "t2m", p_t2m)
-                        map_upload_queue.append((p_t2m, f"{prefix}/t2m_f{h:03d}.webp", "image/webp", 21600))
-
-                        p_mslp = os.path.join(tmpdir, f"{dom_name}_mslp_f{h:03d}.geojson")
-                        export_contours_geojson(reg.apply(mslp_hpa), reg.lons, reg.lats, p_mslp, step=4, prop_name="hpa")
-                        map_upload_queue.append((p_mslp, f"{prefix}/mslp_f{h:03d}.geojson", "application/geo+json", 21600))
-
-                        if gh500_m is not None:
-                            p_z500 = os.path.join(tmpdir, f"{dom_name}_z500_f{h:03d}.geojson")
-                            export_contours_geojson(reg.apply(gh500_m / 10.0), reg.lons, reg.lats, p_z500, step=4, prop_name="dam")
-                            map_upload_queue.append((p_z500, f"{prefix}/z500_f{h:03d}.geojson", "application/geo+json", 21600))
-
-                        if precip_24h is not None:
-                            p_prec = os.path.join(tmpdir, f"{dom_name}_precip_24h_f{h:03d}.webp")
-                            colorize_to_webp(reg.apply(precip_24h), "precip_24h", p_prec)
-                            map_upload_queue.append((p_prec, f"{prefix}/precip_24h_f{h:03d}.webp", "image/webp", 21600))
-
+                    gh_lv = {lv: fields[f"gh{lv}"] / 9.80665 for lv in PL_LEVELS if f"gh{lv}" in fields}
+                    t_lv = {lv: fields[f"t{lv}"] - 273.15 for lv in PL_LEVELS if f"t{lv}" in fields}
+                    precip_24h = np.maximum(0.0, tp_cum_cache[h] - tp_cum_cache[h - 24]) if (h >= 24 and (h - 24) in tp_cum_cache) else None
+                    snow_24h = np.maximum(0.0, snow_cum_cache[h] - snow_cum_cache[h - 24]) if (h >= 24 and (h - 24) in snow_cum_cache) else None
+                    snow_lvl = compute_snow_level_m(
+                        t2m_c, rh2m, orog_grid,
+                        [(gh_lv.get(925), t_lv.get(925)), (gh_lv.get(850), t_lv.get(850)), (gh_lv.get(700), t_lv.get(700)), (gh_lv.get(500), t_lv.get(500))],
+                    )
+                    render_step_maps(
+                        "icon_eu", run_id, h, regridders,
+                        {
+                            "t850": t850_c, "t2m": t2m_c, "wind10m": w10_kmh, "snow_level": snow_lvl,
+                            "precip_24h": precip_24h, "snow_24h": snow_24h, "mslp": mslp_hpa,
+                            "z500_dam": gh_lv[500] / 10.0 if 500 in gh_lv else None,
+                        },
+                        tmpdir, map_upload_queue,
+                    )
                     for old_k in [k for k in tp_cum_cache if k < h - 24]:
                         del tp_cum_cache[old_k]
+                        snow_cum_cache.pop(old_k, None)
 
                 if h % 12 == 0:
                     print(f"[ICON-EU] +{h:03d}h tamamlandi.", flush=True)
@@ -313,13 +310,7 @@ def main():
             for k, v in DOMAINS.items()
         },
         "stepsHours": sorted_map_steps,
-        "layers": {
-            "t850": {"format": "webp", "unit": "°C", "steps": sorted_map_steps},
-            "t2m": {"format": "webp", "unit": "°C", "steps": sorted_map_steps},
-            "mslp": {"format": "geojson", "unit": "hPa", "steps": sorted_map_steps},
-            "z500": {"format": "geojson", "unit": "dam", "steps": sorted_map_steps},
-            "precip_24h": {"format": "webp", "unit": "mm", "steps": [h for h in sorted_map_steps if h >= 24]},
-        },
+        "layers": build_manifest_layers(sorted_map_steps),
         "pathTemplate": f"v1/maps/icon_eu/{run_id}/{{domain}}/{{layer}}_f{{step3}}.{{ext}}",
         "stations": {**station_meta, "stepsHours": STATION_STEPS},
         "attribution": "DWD Open Data (CC BY 4.0) & GeoNames (CC BY 4.0)",
