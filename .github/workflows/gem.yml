@@ -2,8 +2,6 @@ name: Pipeline - ECCC GEM GDPS 0.15° (~15 km + TR/EU Stations)
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "23 5,17 * * *"   # 00Z ve 12Z ana run'ları yayınlandıktan sonra (UTC)
 
 concurrency:
   group: model-gem-015
