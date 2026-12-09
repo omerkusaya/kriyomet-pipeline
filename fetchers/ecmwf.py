@@ -1,11 +1,14 @@
+import json
 import os
 import tempfile
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import eccodes
 import numpy as np
-from ecmwf.opendata import Client
+import requests
 
 from core.r2 import upload_files_parallel, upload_json
 from core.render import (
@@ -19,143 +22,200 @@ from core.stations import (
     upload_station_outputs,
 )
 
+# Birincil: GCS (AWS SlowDown engeli yok) | Yedekler: AWS CloudFront CDN & ECMWF Portal
+MIRRORS = [
+    ("gcs", "https://storage.googleapis.com/ecmwf-open-data"),
+    ("cloudfront", "https://d2zvc0wgha4k2l.cloudfront.net"),
+    ("ecmwf", "https://data.ecmwf.int/ecpds/home/opendata"),
+]
+
 DOMAINS = {
     "tr": {"bbox": [25.0, 35.0, 46.0, 43.0], "width": 1050, "height": 520},
     "eu": {"bbox": [-12.0, 32.0, 48.0, 66.0], "width": 1200, "height": 960},
 }
 
-# İşleme kırpma kutusu (global 3600x1801 -> 641x381'e düşürür, RAM < 200 MB kalır)
 CROP_BBOX = (-14.0, 30.0, 50.0, 68.0)
 
-# İstasyon zaman serisi: 0-144s 3 saatlik, 150-240s 6 saatlik (toplam 65 adım = 10 gün)
-STATION_STEPS = list(range(0, 145, 3)) + list(range(150, 241, 6))
-
-# Harita çizim adımları (WebP + GeoJSON)
+# 0-72s: 3 saatlik | 78-240s: 6 saatlik (toplam 53 adım = 10 gün)
+STATION_STEPS = list(range(0, 73, 3)) + list(range(78, 241, 6))
 MAP_STEPS = {0, 6, 12, 18, 24, 30, 36, 42, 48, 54, 60, 66, 72, 84, 96, 108, 120, 144, 168, 192, 216, 240}
 
-SFC_INSTANT = ["2t", "2d", "msl", "10u", "10v", "tcc"]
-SFC_ACCUM = ["tp", "ssrd", "10fg"]
-PL_PARAMS = ["t", "gh", "r"]
-PL_LEVELS = [925, 850, 700, 500]
+SFC_INSTANT = {"2t", "2d", "msl", "10u", "10v", "tcc"}
+SFC_ACCUM = {"tp", "ssrd", "10fg", "10fg3"}
+PL_PARAMS = {"t", "gh", "r"}
+PL_LEVELS = {925, 850, 700, 500}
+PL_LEVELS_STR = {str(lv) for lv in PL_LEVELS}
+
+_THREAD_LOCAL = threading.local()
 
 
-def create_client() -> tuple[Client, datetime]:
-    """AWS aynasından en yeni tamamlanmış (+240h) 00Z/12Z 0.1° run'ını bulur; gerekirse ECMWF'e düşer."""
-    for src in ("aws", "ecmwf"):
-        try:
-            client = Client(source=src, model="ifs", resol="0p1")
-            latest_dt = client.latest(stream="oper", type="fc", levtype="sfc", step=240, param="2t")
-            print(f"[ECMWF 0.1°] Kaynak: {src} | Run: {latest_dt.strftime('%Y-%m-%d %H:%M UTC')}")
-            return client, latest_dt
-        except Exception as exc:
-            print(f"[ECMWF 0.1°] {src} kaynağında hata: {exc}")
-    raise RuntimeError("ECMWF 0.1° (+240h) tamamlanmış run hiçbir aynada bulunamadı.")
+def _get_session() -> requests.Session:
+    if not hasattr(_THREAD_LOCAL, "session"):
+        s = requests.Session()
+        s.headers.update({"User-Agent": "Kriyomet-Pipeline/2.0 (CC-BY-4.0 ECMWF Open Data)"})
+        _THREAD_LOCAL.session = s
+    return _THREAD_LOCAL.session
 
 
-def decode_grib_cropped(path: str) -> tuple[np.ndarray, np.ndarray, dict[tuple[str, str, int], tuple[np.ndarray, str]]]:
-    """
-    GRIB2 dosyasındaki tüm mesajları okur, boylamı [-180, 180) artan sıraya çevirir,
-    enlemi artan (Güney->Kuzey) yapar ve CROP_BBOX alanına kırpar.
-    """
+def _rel_path(run_dt: datetime, step: int, kind: str, ext: str) -> str:
+    ymd = run_dt.strftime("%Y%m%d")
+    hh = f"{run_dt.hour:02d}"
+    return f"{ymd}/{hh}z/ifs/0p1/oper/{ymd}{hh}0000-{step}h-oper-fc-{kind}.{ext}"
+
+
+def _http_get_with_fallback(mirrors: list[tuple[str, str]], rel_path: str, headers: dict | None = None) -> tuple[bytes, int]:
+    sess = _get_session()
+    last_err = None
+    for name, base in mirrors:
+        url = f"{base}/{rel_path}"
+        for attempt in range(4):
+            try:
+                resp = sess.get(url, headers=headers, timeout=45)
+                if resp.status_code in (200, 206):
+                    return resp.content, resp.status_code
+                if resp.status_code in (429, 500, 502, 503, 504):
+                    time.sleep(2 ** attempt)
+                    continue
+                last_err = RuntimeError(f"{name} HTTP {resp.status_code}: {url}")
+                break
+            except requests.RequestException as exc:
+                last_err = exc
+                time.sleep(2 ** attempt)
+    raise RuntimeError(f"Indirme basarisiz ({rel_path}): {last_err}")
+
+
+def detect_latest_completed_run() -> tuple[list[tuple[str, str]], datetime]:
+    """Son 4 günün 00Z/12Z run'ları içinde +240h (-pl.index) tamamlanmış en yenisini bulur."""
+    now = datetime.now(timezone.utc)
+    base_hour = 12 if now.hour >= 12 else 0
+    latest_candidate = now.replace(hour=base_hour, minute=0, second=0, microsecond=0)
+    candidates = [latest_candidate - timedelta(hours=12 * i) for i in range(8)]
+
+    sess = _get_session()
+    for name, base in MIRRORS:
+        for run_dt in candidates:
+            url = f"{base}/{_rel_path(run_dt, 240, 'pl', 'index')}"
+            try:
+                r = sess.head(url, timeout=15)
+                if r.status_code == 200:
+                    # Çalışan aynayı öne al, diğerlerini yedek sıraya koy
+                    ordered = [(name, base)] + [m for m in MIRRORS if m[0] != name]
+                    print(f"[ECMWF 0.1°] Kaynak: {name} | Run: {run_dt.strftime('%Y-%m-%d %H:%M UTC')}", flush=True)
+                    return ordered, run_dt
+            except requests.RequestException:
+                continue
+    raise RuntimeError("ECMWF 0.1° (+240h) tamamlanmis run bulunamadi.")
+
+
+def _fetch_selected_messages(
+    mirrors: list[tuple[str, str]],
+    run_dt: datetime,
+    step: int,
+    kind: str,
+    want_params: set[str],
+    want_levels: set[str] | None = None,
+) -> list[bytes]:
+    """Sibling .index dosyasını okuyup yalnızca seçili alanları birleştirilmiş HTTP Range ile RAM'e çeker."""
+    idx_bytes, _ = _http_get_with_fallback(mirrors, _rel_path(run_dt, step, kind, "index"))
+    records = []
+    for line in idx_bytes.decode("utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        rec = json.loads(line)
+        if rec.get("param") not in want_params:
+            continue
+        if want_levels is not None and str(rec.get("levelist", "")) not in want_levels:
+            continue
+        records.append((int(rec["_offset"]), int(rec["_length"])))
+
+    if not records:
+        return []
+
+    # 512 KB'dan yakın aralıkları tek HTTP Range isteğinde birleştir
+    records.sort(key=lambda x: x[0])
+    spans: list[tuple[int, int, list[tuple[int, int]]]] = []
+    for off, length in records:
+        end = off + length
+        if spans and (off - spans[-1][1]) <= 512 * 1024:
+            s_start, s_end, items = spans[-1]
+            items.append((off, length))
+            spans[-1] = (s_start, max(s_end, end), items)
+        else:
+            spans.append((off, end, [(off, length)]))
+
+    grib_rel = _rel_path(run_dt, step, kind, "grib2")
+    messages: list[bytes] = []
+    for s_start, s_end, items in spans:
+        buf, status = _http_get_with_fallback(
+            mirrors, grib_rel, headers={"Range": f"bytes={s_start}-{s_end - 1}"}
+        )
+        base_off = 0 if status == 200 else s_start
+        for off, length in items:
+            rel_start = off - base_off
+            messages.append(buf[rel_start : rel_start + length])
+    return messages
+
+
+def _decode_messages_cropped(messages: list[bytes]) -> tuple[np.ndarray, np.ndarray, dict]:
     west, south, east, north = CROP_BBOX
-    lats_crop = None
-    lons_crop = None
-    lat_mask = None
-    lon_order = None
-    lon_mask = None
+    lats_crop = lons_crop = lat_mask = lon_order = lon_mask = None
     fields: dict[tuple[str, str, int], tuple[np.ndarray, str]] = {}
 
-    with open(path, "rb") as f:
-        while True:
-            gid = eccodes.codes_grib_new_from_file(f)
-            if gid is None:
-                break
-            try:
-                short = eccodes.codes_get(gid, "shortName")
-                levtype = eccodes.codes_get(gid, "typeOfLevel")
-                level = int(eccodes.codes_get(gid, "level"))
-                units = eccodes.codes_get(gid, "units")
-                ni = int(eccodes.codes_get(gid, "Ni"))
-                nj = int(eccodes.codes_get(gid, "Nj"))
+    for raw_msg in messages:
+        gid = eccodes.codes_new_from_message(raw_msg)
+        try:
+            short = eccodes.codes_get(gid, "shortName")
+            levtype = eccodes.codes_get(gid, "typeOfLevel")
+            level = int(eccodes.codes_get(gid, "level"))
+            units = eccodes.codes_get(gid, "units")
+            ni = int(eccodes.codes_get(gid, "Ni"))
+            nj = int(eccodes.codes_get(gid, "Nj"))
 
-                vals = eccodes.codes_get_values(gid).astype(np.float32)
-                if eccodes.codes_get(gid, "bitmapPresent") == 1:
-                    missing = eccodes.codes_get(gid, "missingValue")
-                    vals[vals == missing] = np.nan
-                arr = vals.reshape(nj, ni)
+            vals = eccodes.codes_get_values(gid).astype(np.float32)
+            if eccodes.codes_get(gid, "bitmapPresent") == 1:
+                missing = eccodes.codes_get(gid, "missingValue")
+                vals[vals == missing] = np.nan
+            arr = vals.reshape(nj, ni)
 
-                if lats_crop is None:
-                    lat1 = float(eccodes.codes_get(gid, "latitudeOfFirstGridPointInDegrees"))
-                    lat2 = float(eccodes.codes_get(gid, "latitudeOfLastGridPointInDegrees"))
-                    lon1 = float(eccodes.codes_get(gid, "longitudeOfFirstGridPointInDegrees"))
-                    di = float(eccodes.codes_get(gid, "iDirectionIncrementInDegrees"))
+            lat1 = float(eccodes.codes_get(gid, "latitudeOfFirstGridPointInDegrees"))
+            lat2 = float(eccodes.codes_get(gid, "latitudeOfLastGridPointInDegrees"))
+            flip_lat = lat1 > lat2
 
-                    lats_raw = np.linspace(lat1, lat2, nj, dtype=np.float64)
-                    flip_lat = lats_raw[0] > lats_raw[-1]
-                    lats_asc = lats_raw[::-1] if flip_lat else lats_raw
+            if lats_crop is None:
+                lon1 = float(eccodes.codes_get(gid, "longitudeOfFirstGridPointInDegrees"))
+                di = float(eccodes.codes_get(gid, "iDirectionIncrementInDegrees"))
 
-                    lons_raw = (lon1 + np.arange(ni, dtype=np.float64) * di) % 360.0
-                    lons_180 = np.where(lons_raw > 180.0, lons_raw - 360.0, lons_raw)
-                    lon_order = np.argsort(lons_180)
-                    lons_asc = lons_180[lon_order]
+                lats_raw = np.linspace(lat1, lat2, nj, dtype=np.float64)
+                lats_asc = lats_raw[::-1] if flip_lat else lats_raw
 
-                    lat_mask = (lats_asc >= south) & (lats_asc <= north)
-                    lon_mask = (lons_asc >= west) & (lons_asc <= east)
-                    lats_crop = lats_asc[lat_mask]
-                    lons_crop = lons_asc[lon_mask]
-                else:
-                    lat1 = float(eccodes.codes_get(gid, "latitudeOfFirstGridPointInDegrees"))
-                    lat2 = float(eccodes.codes_get(gid, "latitudeOfLastGridPointInDegrees"))
-                    flip_lat = lat1 > lat2
+                lons_raw = (lon1 + np.arange(ni, dtype=np.float64) * di) % 360.0
+                lons_180 = np.where(lons_raw > 180.0, lons_raw - 360.0, lons_raw)
+                lon_order = np.argsort(lons_180)
+                lons_asc = lons_180[lon_order]
 
-                if flip_lat:
-                    arr = arr[::-1, :]
-                arr = arr[:, lon_order]
-                arr = arr[lat_mask, :][:, lon_mask]
-                fields[(short, levtype, level)] = (arr, units)
-            finally:
-                eccodes.codes_release(gid)
+                lat_mask = (lats_asc >= south) & (lats_asc <= north)
+                lon_mask = (lons_asc >= west) & (lons_asc <= east)
+                lats_crop = lats_asc[lat_mask]
+                lons_crop = lons_asc[lon_mask]
+
+            if flip_lat:
+                arr = arr[::-1, :]
+            arr = arr[:, lon_order]
+            arr = arr[lat_mask, :][:, lon_mask]
+            fields[(short, levtype, level)] = (arr, units)
+        finally:
+            eccodes.codes_release(gid)
 
     return lats_crop, lons_crop, fields
 
 
-def fetch_step(client: Client, run_dt: datetime, step: int, tmpdir: str):
-    """Tek bir zaman adımının -sfc ve -pl alanlarını byte-range ile indirir ve kırpar."""
-    date_str = run_dt.strftime("%Y%m%d")
-    time_hr = run_dt.hour
-    sfc_path = os.path.join(tmpdir, f"sfc_{step:03d}.grib2")
-    pl_path = os.path.join(tmpdir, f"pl_{step:03d}.grib2")
-
-    sfc_params = SFC_INSTANT + (["z"] if step == 0 else SFC_ACCUM)
-    client.retrieve(
-        date=date_str,
-        time=time_hr,
-        stream="oper",
-        type="fc",
-        levtype="sfc",
-        step=step,
-        param=sfc_params,
-        target=sfc_path,
-    )
-    client.retrieve(
-        date=date_str,
-        time=time_hr,
-        stream="oper",
-        type="fc",
-        levtype="pl",
-        levelist=PL_LEVELS,
-        step=step,
-        param=PL_PARAMS,
-        target=pl_path,
-    )
-
-    lats, lons, sfc_fields = decode_grib_cropped(sfc_path)
-    _, _, pl_fields = decode_grib_cropped(pl_path)
-
-    os.remove(sfc_path)
-    os.remove(pl_path)
-    sfc_fields.update(pl_fields)
-    return step, lats, lons, sfc_fields
+def fetch_step(mirrors: list[tuple[str, str]], run_dt: datetime, step: int):
+    sfc_params = SFC_INSTANT | ({"z"} if step == 0 else SFC_ACCUM)
+    sfc_msgs = _fetch_selected_messages(mirrors, run_dt, step, "sfc", sfc_params)
+    pl_msgs = _fetch_selected_messages(mirrors, run_dt, step, "pl", PL_PARAMS, PL_LEVELS_STR)
+    lats, lons, fields = _decode_messages_cropped(sfc_msgs + pl_msgs)
+    return step, lats, lons, fields
 
 
 def _get_field(fields: dict, short_names: list[str], level: int | None = None):
@@ -171,15 +231,14 @@ def compute_rh_percent(t_c: np.ndarray, td_c: np.ndarray) -> np.ndarray:
 
 
 def main():
-    client, run_dt = create_client()
+    mirrors, run_dt = detect_latest_completed_run()
     run_iso = run_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     run_id = run_dt.strftime("%Y%m%d_%Hz")
 
-    # 1. İstasyon kataloğunu derle (~973 TR ilçesi + 15 dağ + Avrupa şehirleri)
     stations = build_station_catalog()
     n_st = len(stations)
     n_steps = len(STATION_STEPS)
-    print(f"[ECMWF 0.1°] Katalog hazir: {n_st} konum (TR + EU)")
+    print(f"[ECMWF 0.1°] Katalog hazir: {n_st} konum (TR + EU)", flush=True)
 
     var_names = [
         "t2m", "td2m", "rh2m", "mslp", "precip", "w10", "wdir10", "gust10", "tcc", "swrad",
@@ -197,15 +256,11 @@ def main():
     map_upload_queue: list[tuple[str, str, str, int]] = []
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        # 4 adım paralel indirip sırayla işle (birikimli tp/ssrd farkı için kronolojik sıra korunur)
-        batch_size = 4
+        batch_size = 6
         for start in range(0, n_steps, batch_size):
             batch_indices = list(range(start, min(start + batch_size, n_steps)))
             with ThreadPoolExecutor(max_workers=batch_size) as pool:
-                futs = [
-                    pool.submit(fetch_step, client, run_dt, STATION_STEPS[i], tmpdir)
-                    for i in batch_indices
-                ]
+                futs = [pool.submit(fetch_step, mirrors, run_dt, STATION_STEPS[i]) for i in batch_indices]
                 results = [f.result() for f in futs]
 
             for step_idx, (step, lats, lons, fields) in zip(batch_indices, results):
@@ -215,22 +270,20 @@ def main():
                         for name, cfg in DOMAINS.items()
                     }
                     sampler = RegularGridStationSampler(lats, lons, stations)
-                    print(f"[ECMWF 0.1°] Kirpilmis izgaralar hazir: {len(lats)}x{len(lons)}")
+                    print(f"[ECMWF 0.1°] Kirpilmis izgaralar hazir: {len(lats)}x{len(lons)}", flush=True)
 
-                # Yüzey orografisi (step 0) -> model rakımı (m)
                 if step == 0:
                     z_sfc, _ = _get_field(fields, ["z", "orog"], level=0)
                     if z_sfc is not None:
                         model_elev_m = (sampler.sample(z_sfc) / 9.80665).astype(np.float32)
 
-                # Temel yüzey alanları
                 t2m_raw, _ = _get_field(fields, ["2t", "t2m"])
                 td2m_raw, _ = _get_field(fields, ["2d", "d2m"])
                 msl_raw, _ = _get_field(fields, ["msl", "prmsl"])
                 u10_raw, _ = _get_field(fields, ["10u", "u10"])
                 v10_raw, _ = _get_field(fields, ["10v", "v10"])
                 tcc_raw, tcc_u = _get_field(fields, ["tcc"])
-                gust_raw, _ = _get_field(fields, ["10fg", "fg10"])
+                gust_raw, _ = _get_field(fields, ["10fg3", "fg310", "10fg", "fg10"])
 
                 t2m_c = t2m_raw - 273.15
                 td2m_c = td2m_raw - 273.15
@@ -240,7 +293,6 @@ def main():
                 wdir10 = (np.rad2deg(np.arctan2(-u10_raw, -v10_raw)) + 360.0) % 360.0
                 tcc_pct = tcc_raw * 100.0 if (tcc_u in ("(0 - 1)", "1") or float(np.nanmax(tcc_raw)) <= 1.05) else tcc_raw
 
-                # Birikimli yağış (tp) -> mm (ECMWF ID 228 birimi m -> *1000)
                 if step == 0:
                     tp_cum = np.zeros_like(t2m_c)
                     step_prec = np.zeros_like(t2m_c)
@@ -261,12 +313,10 @@ def main():
                 if step in MAP_STEPS:
                     tp_cum_cache[step] = tp_cum.copy()
 
-                # Basınç seviyeleri
                 t850_raw, _ = _get_field(fields, ["t"], level=850)
                 t850_c = t850_raw - 273.15
                 gh500_raw, _ = _get_field(fields, ["gh"], level=500)
 
-                # İstasyonları örnekle (< 1 ms)
                 series_by_var["t2m"][step_idx] = sampler.sample(t2m_c)
                 series_by_var["td2m"][step_idx] = sampler.sample(td2m_c)
                 series_by_var["rh2m"][step_idx] = sampler.sample(rh2m)
@@ -291,7 +341,6 @@ def main():
                     if r_lv is not None:
                         series_by_var[f"rh{lv}"][step_idx] = sampler.sample(r_lv)
 
-                # Harita çizimi (yalnızca MAP_STEPS adımlarında)
                 if step in MAP_STEPS:
                     precip_24h = None
                     if step >= 24 and (step - 24) in tp_cum_cache:
@@ -322,18 +371,15 @@ def main():
                             colorize_to_webp(reg.apply(precip_24h), "precip_24h", p_prec)
                             map_upload_queue.append((p_prec, f"{prefix}/precip_24h_f{step:03d}.webp", "image/webp", 21600))
 
-                    # Eski tp önbelleğini temizle (sadece son 24 saat yeterli)
                     for old_k in [k for k in tp_cum_cache if k < step - 24]:
                         del tp_cum_cache[old_k]
 
-            print(f"[ECMWF 0.1°] Adim +{STATION_STEPS[batch_indices[-1]]:03d}h tamamlandi.")
+            print(f"[ECMWF 0.1°] Adim +{STATION_STEPS[batch_indices[-1]]:03d}h tamamlandi.", flush=True)
 
-        # 2. Haritaları R2'ye yükle
-        print(f"[ECMWF 0.1°] {len(map_upload_queue)} harita dosyasi R2'ye yukleniyor...")
+        print(f"[ECMWF 0.1°] {len(map_upload_queue)} harita dosyasi R2'ye yukleniyor...", flush=True)
         upload_files_parallel(map_upload_queue, max_workers=12)
 
-        # 3. 3.000 istasyon verisini (~123 il/ülke JSON grubu) R2'ye yükle
-        print("[ECMWF 0.1°] TR ilceleri + EU sehirleri R2'ye yukleniyor...")
+        print("[ECMWF 0.1°] TR ilceleri + EU sehirleri R2'ye yukleniyor...", flush=True)
         station_meta = upload_station_outputs(
             model="ecmwf_01",
             run_iso=run_iso,
@@ -345,7 +391,6 @@ def main():
             tmpdir=tmpdir,
         )
 
-    # 4. Model Manifestini güncelle
     sorted_map_steps = sorted(MAP_STEPS)
     manifest = {
         "schemaVersion": "1.0",
@@ -371,7 +416,7 @@ def main():
         "attribution": "ECMWF Open Data (CC BY 4.0) & GeoNames (CC BY 4.0)",
     }
     upload_json("v1/manifests/ecmwf_01.json", manifest, max_age=300)
-    print(f"[ECMWF 0.1°] TAMAMLANDI! ({station_meta['stationCount']} nokta, {station_meta['groupCount']} grup)")
+    print(f"[ECMWF 0.1°] TAMAMLANDI! ({station_meta['stationCount']} nokta, {station_meta['groupCount']} grup)", flush=True)
 
 
 if __name__ == "__main__":
