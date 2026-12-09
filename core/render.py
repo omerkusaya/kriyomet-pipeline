@@ -2,14 +2,14 @@ import json
 import numpy as np
 from PIL import Image
 from scipy.spatial import cKDTree
+from scipy.interpolate import RegularGridInterpolator
 from scipy.ndimage import gaussian_filter
 import contourpy
 
-# (deger, R, G, B, Alpha) — WXCHARTS tarzı yüksek kontrastlı skalalar
 PALETTES = {
     "precip_24h": [
         (0.0,   0,   0,   0,   0),
-        (0.2,   0,   0,   0,   0),   # 0.2 mm altı tamamen şeffaf
+        (0.2,   0,   0,   0,   0),
         (0.5, 165, 215, 165, 165),
         (2.0,  70, 175,  75, 200),
         (7.0,  20, 130,  50, 215),
@@ -27,7 +27,7 @@ PALETTES = {
         (-12.0,  45,  55, 215, 220),
         (-8.0,   25, 130, 235, 220),
         (-4.0,   55, 205, 235, 215),
-        (0.0,   195, 245, 245, 210),  # 0°C keskin geçiş
+        (0.0,   195, 245, 245, 210),
         (4.0,    90, 205, 105, 215),
         (8.0,   220, 225,  60, 220),
         (12.0,  245, 155,  30, 225),
@@ -39,7 +39,7 @@ PALETTES = {
         (-20.0, 165, 185, 255, 220),
         (-12.0,  85,  60, 220, 220),
         (-6.0,   30, 105, 230, 220),
-        (0.0,   145, 225, 250, 215),  # 0°C donma sınırı
+        (0.0,   145, 225, 250, 215),
         (5.0,    75, 195, 115, 215),
         (10.0,  160, 220,  70, 215),
         (16.0,  245, 215,  45, 220),
@@ -59,10 +59,6 @@ def _to_xyz(lat_deg: np.ndarray, lon_deg: np.ndarray) -> np.ndarray:
 
 
 def mercator_grid(bbox: list[float], width: int, height: int) -> tuple[np.ndarray, np.ndarray]:
-    """
-    MapLibre / Leaflet (EPSG:3857) ile sıfır kaymalı eşleşen 1D lon ve 1D lat (Kuzey→Güney) üretir.
-    bbox: [west, south, east, north]
-    """
     west, south, east, north = bbox
     lons = np.linspace(west, east, width, dtype=np.float64)
 
@@ -76,7 +72,7 @@ def mercator_grid(bbox: list[float], width: int, height: int) -> tuple[np.ndarra
 
 
 class IcosahedralRegridder:
-    """ICON'un üçgen ızgarasından hedef Web Mercator piksellerine hızlı IDW eşleyici."""
+    """ICON üçgen ızgarasından Web Mercator piksellerine IDW eşleyici."""
 
     def __init__(self, clat: np.ndarray, clon: np.ndarray, bbox: list[float], width: int, height: int):
         west, south, east, north = bbox
@@ -103,8 +99,30 @@ class IcosahedralRegridder:
 
     def apply(self, raw_values: np.ndarray) -> np.ndarray:
         sub = raw_values[self.src_idx]
-        interpolated = np.sum(sub[self.nn] * self.weights, axis=1)
-        return interpolated.reshape(self.shape)
+        return np.sum(sub[self.nn] * self.weights, axis=1).reshape(self.shape)
+
+
+class RegularLatLonRegridder:
+    """ECMWF, GFS, GEM, ARPEGE düzenli (lat, lon) ızgaralarından Web Mercator'e bilinear eşleyici."""
+
+    def __init__(self, src_lats_asc: np.ndarray, src_lons_asc: np.ndarray, bbox: list[float], width: int, height: int):
+        self.src_lats = src_lats_asc
+        self.src_lons = src_lons_asc
+        self.lons, self.lats = mercator_grid(bbox, width, height)
+        self.shape = (height, width)
+
+        lon2d, lat2d = np.meshgrid(self.lons, self.lats)
+        self.pts = np.column_stack((lat2d.ravel(), lon2d.ravel()))
+
+    def apply(self, grid_2d: np.ndarray) -> np.ndarray:
+        interp = RegularGridInterpolator(
+            (self.src_lats, self.src_lons),
+            grid_2d,
+            method="linear",
+            bounds_error=False,
+            fill_value=np.nan,
+        )
+        return interp(self.pts).reshape(self.shape).astype(np.float32)
 
 
 def colorize_to_webp(grid: np.ndarray, palette_name: str, out_path: str, quality: int = 88) -> None:
@@ -121,26 +139,26 @@ def colorize_to_webp(grid: np.ndarray, palette_name: str, out_path: str, quality
     img.save(out_path, format="WEBP", quality=quality, method=4)
 
 
-def export_isobars_geojson(
-    mslp_hpa: np.ndarray,
+def export_contours_geojson(
+    field_2d: np.ndarray,
     lons: np.ndarray,
     lats: np.ndarray,
     out_path: str,
-    step_hpa: int = 4,
+    step: int = 4,
+    prop_name: str = "hpa",
+    sigma: float = 1.6,
 ) -> None:
-    """Pürüzsüz MSLP izobarlarını hafif vektörel GeoJSON olarak yazar."""
-    # contourpy için küçük alt-örnekleme + Gaussian yumuşatma + artan Y ekseni (Güney→Kuzey)
-    stride = max(1, mslp_hpa.shape[1] // 300)
-    z = gaussian_filter(mslp_hpa[::-stride, ::stride], sigma=1.6)
+    stride = max(1, field_2d.shape[1] // 300)
+    z = gaussian_filter(field_2d[::-stride, ::stride], sigma=sigma)
     y_asc = lats[::-stride]
     x_asc = lons[::stride]
 
     cg = contourpy.contour_generator(x=x_asc, y=y_asc, z=z)
-    lo = int(np.floor(np.nanmin(z) / step_hpa) * step_hpa)
-    hi = int(np.ceil(np.nanmax(z) / step_hpa) * step_hpa)
+    lo = int(np.floor(np.nanmin(z) / step) * step)
+    hi = int(np.ceil(np.nanmax(z) / step) * step)
 
     features = []
-    for level in range(lo, hi + 1, step_hpa):
+    for level in range(lo, hi + 1, step):
         for line in cg.lines(float(level)):
             if len(line) < 4:
                 continue
@@ -148,11 +166,16 @@ def export_isobars_geojson(
             features.append(
                 {
                     "type": "Feature",
-                    "properties": {"hpa": level},
+                    "properties": {prop_name: level},
                     "geometry": {"type": "LineString", "coordinates": coords},
                 }
             )
 
-    fc = {"type": "FeatureCollection", "features": features}
     with open(out_path, "w", encoding="utf-8") as f:
-        json.dump(fc, f, separators=(",", ":"))
+        json.dump({"type": "FeatureCollection", "features": features}, f, separators=(",", ":"))
+
+
+def export_isobars_geojson(
+    mslp_hpa: np.ndarray, lons: np.ndarray, lats: np.ndarray, out_path: str, step_hpa: int = 4
+) -> None:
+    export_contours_geojson(mslp_hpa, lons, lats, out_path, step=step_hpa, prop_name="hpa")
