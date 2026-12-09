@@ -1,0 +1,38 @@
+name: Pipeline - DWD ICON-EU (~6.5 km)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3,9,15,21 * * *"   # 00/06/12/18Z run'ları yayınlandıktan sonra (UTC)
+
+concurrency:
+  group: model-icon-eu
+  cancel-in-progress: false
+
+jobs:
+  build-icon-eu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sistem ecCodes ve CCSDS (libaec) kutuphanelerini kur
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libeccodes0 libeccodes-dev libaec-dev
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Python bagimliliklarini kur
+        run: pip install -r requirements.txt
+
+      - name: ICON-EU haritalarini uret ve R2'ye yukle
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: python -m fetchers.icon_eu
