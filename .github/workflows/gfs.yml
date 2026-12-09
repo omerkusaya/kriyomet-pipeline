@@ -2,8 +2,6 @@ name: Pipeline - NOAA GFS 0.25° (~25 km + TR/EU Stations)
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "37 4,10,16,22 * * *"   # 00/06/12/18Z run'ları yayınlandıktan sonra (UTC)
 
 concurrency:
   group: model-gfs-025
