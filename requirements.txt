@@ -1,4 +1,5 @@
 eccodes>=2.36.0
+ecmwf-opendata>=0.3.35
 numpy>=1.26.0
 scipy>=1.13.0
 Pillow>=10.3.0
