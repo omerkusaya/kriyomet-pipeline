@@ -22,7 +22,6 @@ from core.stations import (
     upload_station_outputs,
 )
 
-# Birincil: GCS (AWS SlowDown engeli yok) | Yedekler: AWS CloudFront CDN & ECMWF Portal
 MIRRORS = [
     ("gcs", "https://storage.googleapis.com/ecmwf-open-data"),
     ("cloudfront", "https://d2zvc0wgha4k2l.cloudfront.net"),
@@ -36,9 +35,13 @@ DOMAINS = {
 
 CROP_BBOX = (-14.0, 30.0, 50.0, 68.0)
 
-# 0-72s: 3 saatlik | 78-240s: 6 saatlik (toplam 53 adım = 10 gün)
-STATION_STEPS = list(range(0, 73, 3)) + list(range(78, 241, 6))
-MAP_STEPS = {0, 6, 12, 18, 24, 30, 36, 42, 48, 54, 60, 66, 72, 84, 96, 108, 120, 144, 168, 192, 216, 240}
+# Kademeli harita adımları (her h >= 24 için h-24 de kümede bulunur)
+ALL_MAP_STEPS = (
+    set(range(0, 49, 3))
+    | set(range(54, 121, 6))
+    | set(range(132, 241, 12))
+    | set(range(264, 361, 24))
+)
 
 SFC_INSTANT = {"2t", "2d", "msl", "10u", "10v", "tcc"}
 SFC_ACCUM = {"tp", "ssrd", "10fg", "10fg3"}
@@ -52,7 +55,7 @@ _THREAD_LOCAL = threading.local()
 def _get_session() -> requests.Session:
     if not hasattr(_THREAD_LOCAL, "session"):
         s = requests.Session()
-        s.headers.update({"User-Agent": "Kriyomet-Pipeline/2.0 (CC-BY-4.0 ECMWF Open Data)"})
+        s.headers.update({"User-Agent": "Kriyomet-Pipeline/2.1 (CC-BY-4.0 ECMWF Open Data)"})
         _THREAD_LOCAL.session = s
     return _THREAD_LOCAL.session
 
@@ -60,6 +63,7 @@ def _get_session() -> requests.Session:
 def _rel_path(run_dt: datetime, step: int, kind: str, ext: str) -> str:
     ymd = run_dt.strftime("%Y%m%d")
     hh = f"{run_dt.hour:02d}"
+    # Cycle 50r1 (Mayıs 2026) itibarıyla 00/06/12/18Z tümü stream=oper altındadır
     return f"{ymd}/{hh}z/ifs/0p1/oper/{ymd}{hh}0000-{step}h-oper-fc-{kind}.{ext}"
 
 
@@ -84,27 +88,30 @@ def _http_get_with_fallback(mirrors: list[tuple[str, str]], rel_path: str, heade
     raise RuntimeError(f"Indirme basarisiz ({rel_path}): {last_err}")
 
 
-def detect_latest_completed_run() -> tuple[list[tuple[str, str]], datetime]:
-    """Son 4 günün 00Z/12Z run'ları içinde +240h (-pl.index) tamamlanmış en yenisini bulur."""
+def detect_latest_completed_run() -> tuple[list[tuple[str, str]], datetime, int]:
+    """00/06/12/18Z arasında tamamlanmış en yeni run'ı bulur (00/12Z -> 360h, 06/18Z -> 144h)."""
     now = datetime.now(timezone.utc)
-    base_hour = 12 if now.hour >= 12 else 0
+    base_hour = (now.hour // 6) * 6
     latest_candidate = now.replace(hour=base_hour, minute=0, second=0, microsecond=0)
-    candidates = [latest_candidate - timedelta(hours=12 * i) for i in range(8)]
+    candidates = [latest_candidate - timedelta(hours=6 * i) for i in range(12)]
 
     sess = _get_session()
     for name, base in MIRRORS:
         for run_dt in candidates:
-            url = f"{base}/{_rel_path(run_dt, 240, 'pl', 'index')}"
+            max_step = 360 if run_dt.hour in (0, 12) else 144
+            url = f"{base}/{_rel_path(run_dt, max_step, 'pl', 'index')}"
             try:
                 r = sess.head(url, timeout=15)
                 if r.status_code == 200:
-                    # Çalışan aynayı öne al, diğerlerini yedek sıraya koy
                     ordered = [(name, base)] + [m for m in MIRRORS if m[0] != name]
-                    print(f"[ECMWF 0.1°] Kaynak: {name} | Run: {run_dt.strftime('%Y-%m-%d %H:%M UTC')}", flush=True)
-                    return ordered, run_dt
+                    print(
+                        f"[ECMWF 0.1°] Kaynak: {name} | Run: {run_dt.strftime('%Y-%m-%d %H:%M UTC')} (+{max_step}h)",
+                        flush=True,
+                    )
+                    return ordered, run_dt, max_step
             except requests.RequestException:
                 continue
-    raise RuntimeError("ECMWF 0.1° (+240h) tamamlanmis run bulunamadi.")
+    raise RuntimeError("ECMWF 0.1° tamamlanmis run bulunamadi.")
 
 
 def _fetch_selected_messages(
@@ -115,7 +122,6 @@ def _fetch_selected_messages(
     want_params: set[str],
     want_levels: set[str] | None = None,
 ) -> list[bytes]:
-    """Sibling .index dosyasını okuyup yalnızca seçili alanları birleştirilmiş HTTP Range ile RAM'e çeker."""
     idx_bytes, _ = _http_get_with_fallback(mirrors, _rel_path(run_dt, step, kind, "index"))
     records = []
     for line in idx_bytes.decode("utf-8").splitlines():
@@ -132,7 +138,6 @@ def _fetch_selected_messages(
     if not records:
         return []
 
-    # 512 KB'dan yakın aralıkları tek HTTP Range isteğinde birleştir
     records.sort(key=lambda x: x[0])
     spans: list[tuple[int, int, list[tuple[int, int]]]] = []
     for off, length in records:
@@ -231,14 +236,20 @@ def compute_rh_percent(t_c: np.ndarray, td_c: np.ndarray) -> np.ndarray:
 
 
 def main():
-    mirrors, run_dt = detect_latest_completed_run()
+    mirrors, run_dt, max_step = detect_latest_completed_run()
     run_iso = run_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     run_id = run_dt.strftime("%Y%m%d_%Hz")
 
+    if max_step == 360:
+        station_steps = list(range(0, 145, 3)) + list(range(150, 361, 6))  # 85 adım (15 gün)
+    else:
+        station_steps = list(range(0, 145, 3))  # 49 adım (6 gün)
+    map_steps = {h for h in ALL_MAP_STEPS if h <= max_step}
+
     stations = build_station_catalog()
     n_st = len(stations)
-    n_steps = len(STATION_STEPS)
-    print(f"[ECMWF 0.1°] Katalog hazir: {n_st} konum (TR + EU)", flush=True)
+    n_steps = len(station_steps)
+    print(f"[ECMWF 0.1°] Katalog: {n_st} konum | {n_steps} istasyon adimi | {len(map_steps)} harita adimi", flush=True)
 
     var_names = [
         "t2m", "td2m", "rh2m", "mslp", "precip", "w10", "wdir10", "gust10", "tcc", "swrad",
@@ -256,11 +267,11 @@ def main():
     map_upload_queue: list[tuple[str, str, str, int]] = []
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        batch_size = 6
+        batch_size = 8
         for start in range(0, n_steps, batch_size):
             batch_indices = list(range(start, min(start + batch_size, n_steps)))
             with ThreadPoolExecutor(max_workers=batch_size) as pool:
-                futs = [pool.submit(fetch_step, mirrors, run_dt, STATION_STEPS[i]) for i in batch_indices]
+                futs = [pool.submit(fetch_step, mirrors, run_dt, station_steps[i]) for i in batch_indices]
                 results = [f.result() for f in futs]
 
             for step_idx, (step, lats, lons, fields) in zip(batch_indices, results):
@@ -310,7 +321,7 @@ def main():
 
                 prev_tp_grid = tp_cum
                 prev_step = step
-                if step in MAP_STEPS:
+                if step in map_steps:
                     tp_cum_cache[step] = tp_cum.copy()
 
                 t850_raw, _ = _get_field(fields, ["t"], level=850)
@@ -341,7 +352,7 @@ def main():
                     if r_lv is not None:
                         series_by_var[f"rh{lv}"][step_idx] = sampler.sample(r_lv)
 
-                if step in MAP_STEPS:
+                if step in map_steps:
                     precip_24h = None
                     if step >= 24 and (step - 24) in tp_cum_cache:
                         precip_24h = np.maximum(0.0, tp_cum_cache[step] - tp_cum_cache[step - 24])
@@ -374,7 +385,7 @@ def main():
                     for old_k in [k for k in tp_cum_cache if k < step - 24]:
                         del tp_cum_cache[old_k]
 
-            print(f"[ECMWF 0.1°] Adim +{STATION_STEPS[batch_indices[-1]]:03d}h tamamlandi.", flush=True)
+            print(f"[ECMWF 0.1°] Adim +{station_steps[batch_indices[-1]]:03d}h tamamlandi.", flush=True)
 
         print(f"[ECMWF 0.1°] {len(map_upload_queue)} harita dosyasi R2'ye yukleniyor...", flush=True)
         upload_files_parallel(map_upload_queue, max_workers=12)
@@ -384,20 +395,21 @@ def main():
             model="ecmwf_01",
             run_iso=run_iso,
             run_id=run_id,
-            steps_hours=STATION_STEPS,
+            steps_hours=station_steps,
             stations=stations,
             series_by_var=series_by_var,
             model_elev_m=model_elev_m,
             tmpdir=tmpdir,
         )
 
-    sorted_map_steps = sorted(MAP_STEPS)
+    sorted_map_steps = sorted(map_steps)
     manifest = {
         "schemaVersion": "1.0",
         "model": "ecmwf_01",
         "label": "ECMWF IFS 0.1° (~9 km)",
         "runIso": run_iso,
         "runId": run_id,
+        "maxStepHours": max_step,
         "updatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "domains": {
             k: {"bbox": v["bbox"], "crs": "EPSG:3857", "width": v["width"], "height": v["height"]}
@@ -412,11 +424,11 @@ def main():
             "precip_24h": {"format": "webp", "unit": "mm", "steps": [h for h in sorted_map_steps if h >= 24]},
         },
         "pathTemplate": f"v1/maps/ecmwf_01/{run_id}/{{domain}}/{{layer}}_f{{step3}}.{{ext}}",
-        "stations": {**station_meta, "stepsHours": STATION_STEPS},
+        "stations": {**station_meta, "stepsHours": station_steps},
         "attribution": "ECMWF Open Data (CC BY 4.0) & GeoNames (CC BY 4.0)",
     }
     upload_json("v1/manifests/ecmwf_01.json", manifest, max_age=300)
-    print(f"[ECMWF 0.1°] TAMAMLANDI! ({station_meta['stationCount']} nokta, {station_meta['groupCount']} grup)", flush=True)
+    print(f"[ECMWF 0.1°] TAMAMLANDI! (+{max_step}h, {station_meta['stationCount']} nokta)", flush=True)
 
 
 if __name__ == "__main__":
