@@ -1,7 +1,7 @@
 name: Pipeline - Météo-France ARPEGE 0.1° (~11 km + TR/EU Stations)
 
 on:
-  workflow_dispatch:   # 00/06/12/18Z run'ları yayınlandıktan sonra (UTC)
+  workflow_dispatch:
 
 concurrency:
   group: model-arpege
