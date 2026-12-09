@@ -13,8 +13,10 @@ import requests
 from core.r2 import upload_files_parallel, upload_json
 from core.render import (
     RegularLatLonRegridder,
-    colorize_to_webp,
-    export_contours_geojson,
+    build_manifest_layers,
+    compute_snow_level_m,
+    compute_snow_step_cm,
+    render_step_maps,
 )
 from core.stations import (
     RegularGridStationSampler,
@@ -65,7 +67,7 @@ for _lv in (850, 700):
 def _get_session() -> requests.Session:
     if not hasattr(_THREAD_LOCAL, "session"):
         s = requests.Session()
-        s.headers.update({"User-Agent": "Kriyomet-Pipeline/2.1 (ECCC MSC Open Data)"})
+        s.headers.update({"User-Agent": "Kriyomet-Pipeline/2.2 (ECCC MSC Open Data)"})
         _THREAD_LOCAL.session = s
     return _THREAD_LOCAL.session
 
@@ -213,6 +215,10 @@ def _to_celsius(arr: np.ndarray) -> np.ndarray:
     return arr - 273.15 if float(np.nanmedian(arr)) > 150.0 else arr
 
 
+def _to_meters(arr: np.ndarray, units: str = "") -> np.ndarray:
+    return arr / 9.80665 if ("s**-2" in units or float(np.nanmedian(arr)) > 15000.0) else arr
+
+
 def _compute_rh(t_c: np.ndarray, td_c: np.ndarray) -> np.ndarray:
     rh = 100.0 * np.exp((17.625 * td_c) / (243.04 + td_c) - (17.625 * t_c) / (243.04 + t_c))
     return np.clip(rh, 0.0, 100.0).astype(np.float32)
@@ -243,8 +249,11 @@ def main():
 
     regridders = None
     sampler = None
+    orog_grid = None
     tp_cum_cache: dict[int, np.ndarray] = {}
+    snow_cum_cache: dict[int, np.ndarray] = {}
     prev_tp_grid = None
+    snow_cum = None
     prev_sw_grid = None
     prev_sw_step = 0
     map_upload_queue: list[tuple[str, str, str, int]] = []
@@ -269,14 +278,14 @@ def main():
                     }
                     sampler = RegularGridStationSampler(lats, lons, stations)
                     prev_tp_grid = np.zeros((len(lats), len(lons)), dtype=np.float32)
+                    snow_cum = np.zeros((len(lats), len(lons)), dtype=np.float32)
                     prev_sw_grid = np.zeros((len(lats), len(lons)), dtype=np.float32)
                     print(f"[GEM 0.15°] Kirpilmis izgaralar hazir: {len(lats)}x{len(lons)}", flush=True)
 
                 if step == 0 and "orog" in fields:
                     orog_arr, orog_u = fields["orog"]
-                    if "s**-2" in orog_u or float(np.nanmax(orog_arr)) > 15000.0:
-                        orog_arr = orog_arr / 9.80665
-                    model_elev_m = sampler.sample(orog_arr).astype(np.float32)
+                    orog_grid = _to_meters(orog_arr, orog_u).astype(np.float32)
+                    model_elev_m = sampler.sample(orog_grid).astype(np.float32)
 
                 t2m_c = _to_celsius(fields["t2m"][0]) if "t2m" in fields else None
                 mslp_hpa = None
@@ -296,14 +305,20 @@ def main():
                         rh2m = np.clip(fields["rh2m"][0], 0.0, 100.0)
                         td2m_c = _compute_td(t2m_c, rh2m)
 
+                w10_kmh = None
                 if "u10" in fields and "v10" in fields:
                     u10, v10 = fields["u10"][0], fields["v10"][0]
-                    series_by_var["w10"][step_idx] = sampler.sample(np.hypot(u10, v10) * 3.6)
+                    w10_kmh = np.hypot(u10, v10) * 3.6
+                    series_by_var["w10"][step_idx] = sampler.sample(w10_kmh)
                     series_by_var["wdir10"][step_idx] = sampler.sample((np.rad2deg(np.arctan2(-u10, -v10)) + 360.0) % 360.0)
                 elif "w10" in fields:
-                    series_by_var["w10"][step_idx] = sampler.sample(fields["w10"][0] * 3.6)
+                    w10_kmh = fields["w10"][0] * 3.6
+                    series_by_var["w10"][step_idx] = sampler.sample(w10_kmh)
                     if "wdir10" in fields:
                         series_by_var["wdir10"][step_idx] = sampler.sample(fields["wdir10"][0])
+
+                t_lv = {lv: _to_celsius(fields[f"t{lv}"][0]) for lv in PL_LEVELS if f"t{lv}" in fields}
+                gh_lv = {lv: _to_meters(fields[f"gh{lv}"][0], fields[f"gh{lv}"][1]) for lv in PL_LEVELS if f"gh{lv}" in fields}
 
                 if step == 0:
                     tp_cum = np.zeros_like(prev_tp_grid)
@@ -316,6 +331,11 @@ def main():
                         step_prec = np.maximum(0.0, tp_cum - prev_tp_grid)
                         prev_tp_grid = tp_cum
                         series_by_var["precip"][step_idx] = sampler.sample(step_prec)
+                        if t2m_c is not None:
+                            snow_cum = snow_cum + compute_snow_step_cm(
+                                step_prec, t2m_c, rh2m, w10_kmh,
+                                [t_lv.get(925), t_lv.get(850), t_lv.get(700), t_lv.get(500)],
+                            )
                     else:
                         tp_cum = prev_tp_grid
 
@@ -332,6 +352,7 @@ def main():
 
                 if step in MAP_STEPS:
                     tp_cum_cache[step] = tp_cum.copy()
+                    snow_cum_cache[step] = snow_cum.copy()
 
                 if t2m_c is not None:
                     series_by_var["t2m"][step_idx] = sampler.sample(t2m_c)
@@ -349,58 +370,41 @@ def main():
                     series_by_var["tcc"][step_idx] = sampler.sample(np.clip(tcc_pct, 0.0, 100.0))
 
                 for lv in PL_LEVELS:
-                    if f"t{lv}" in fields:
-                        series_by_var[f"t{lv}"][step_idx] = sampler.sample(_to_celsius(fields[f"t{lv}"][0]))
-                    if f"gh{lv}" in fields:
-                        gh_arr, gh_u = fields[f"gh{lv}"]
-                        if "s**-2" in gh_u or float(np.nanmedian(gh_arr)) > 15000.0:
-                            gh_arr = gh_arr / 9.80665
-                        series_by_var[f"gh{lv}"][step_idx] = sampler.sample(gh_arr)
+                    if lv in t_lv:
+                        series_by_var[f"t{lv}"][step_idx] = sampler.sample(t_lv[lv])
+                    if lv in gh_lv:
+                        series_by_var[f"gh{lv}"][step_idx] = sampler.sample(gh_lv[lv])
                 for lv in (850, 700):
                     if f"rh{lv}" in fields:
                         series_by_var[f"rh{lv}"][step_idx] = sampler.sample(np.clip(fields[f"rh{lv}"][0], 0.0, 100.0))
 
                 if step in MAP_STEPS:
-                    t850_c = _to_celsius(fields["t850"][0]) if "t850" in fields else None
-                    gh500_m = None
-                    if "gh500" in fields:
-                        gh_arr, gh_u = fields["gh500"]
-                        gh500_m = gh_arr / 9.80665 if ("s**-2" in gh_u or float(np.nanmedian(gh_arr)) > 15000.0) else gh_arr
-
-                    precip_24h = None
-                    if step >= 24 and (step - 24) in tp_cum_cache:
-                        precip_24h = np.maximum(0.0, tp_cum_cache[step] - tp_cum_cache[step - 24])
-
-                    for dom_name, reg in regridders.items():
-                        prefix = f"v1/maps/gem_015/{run_id}/{dom_name}"
-
-                        if t850_c is not None:
-                            p_t850 = os.path.join(tmpdir, f"{dom_name}_t850_f{step:03d}.webp")
-                            colorize_to_webp(reg.apply(t850_c), "t850", p_t850)
-                            map_upload_queue.append((p_t850, f"{prefix}/t850_f{step:03d}.webp", "image/webp", 21600))
-
-                        if t2m_c is not None:
-                            p_t2m = os.path.join(tmpdir, f"{dom_name}_t2m_f{step:03d}.webp")
-                            colorize_to_webp(reg.apply(t2m_c), "t2m", p_t2m)
-                            map_upload_queue.append((p_t2m, f"{prefix}/t2m_f{step:03d}.webp", "image/webp", 21600))
-
-                        if mslp_hpa is not None:
-                            p_mslp = os.path.join(tmpdir, f"{dom_name}_mslp_f{step:03d}.geojson")
-                            export_contours_geojson(reg.apply(mslp_hpa), reg.lons, reg.lats, p_mslp, step=4, prop_name="hpa")
-                            map_upload_queue.append((p_mslp, f"{prefix}/mslp_f{step:03d}.geojson", "application/geo+json", 21600))
-
-                        if gh500_m is not None:
-                            p_z500 = os.path.join(tmpdir, f"{dom_name}_z500_f{step:03d}.geojson")
-                            export_contours_geojson(reg.apply(gh500_m / 10.0), reg.lons, reg.lats, p_z500, step=4, prop_name="dam")
-                            map_upload_queue.append((p_z500, f"{prefix}/z500_f{step:03d}.geojson", "application/geo+json", 21600))
-
-                        if precip_24h is not None:
-                            p_prec = os.path.join(tmpdir, f"{dom_name}_precip_24h_f{step:03d}.webp")
-                            colorize_to_webp(reg.apply(precip_24h), "precip_24h", p_prec)
-                            map_upload_queue.append((p_prec, f"{prefix}/precip_24h_f{step:03d}.webp", "image/webp", 21600))
-
+                    precip_24h = np.maximum(0.0, tp_cum_cache[step] - tp_cum_cache[step - 24]) if (step >= 24 and (step - 24) in tp_cum_cache) else None
+                    snow_24h = np.maximum(0.0, snow_cum_cache[step] - snow_cum_cache[step - 24]) if (step >= 24 and (step - 24) in snow_cum_cache) else None
+                    snow_lvl = (
+                        compute_snow_level_m(
+                            t2m_c, rh2m, orog_grid,
+                            [(gh_lv.get(925), t_lv.get(925)), (gh_lv.get(850), t_lv.get(850)), (gh_lv.get(700), t_lv.get(700)), (gh_lv.get(500), t_lv.get(500))],
+                        )
+                        if t2m_c is not None else None
+                    )
+                    render_step_maps(
+                        "gem_015", run_id, step, regridders,
+                        {
+                            "t850": t_lv.get(850),
+                            "t2m": t2m_c,
+                            "wind10m": w10_kmh,
+                            "snow_level": snow_lvl,
+                            "precip_24h": precip_24h,
+                            "snow_24h": snow_24h,
+                            "mslp": mslp_hpa,
+                            "z500_dam": gh_lv[500] / 10.0 if 500 in gh_lv else None,
+                        },
+                        tmpdir, map_upload_queue,
+                    )
                     for old_k in [k for k in tp_cum_cache if k < step - 24]:
                         del tp_cum_cache[old_k]
+                        snow_cum_cache.pop(old_k, None)
 
                 if step % 12 == 0:
                     print(f"[GEM 0.15°] +{step:03d}h tamamlandi.", flush=True)
@@ -434,13 +438,7 @@ def main():
             for k, v in DOMAINS.items()
         },
         "stepsHours": sorted_map_steps,
-        "layers": {
-            "t850": {"format": "webp", "unit": "°C", "steps": sorted_map_steps},
-            "t2m": {"format": "webp", "unit": "°C", "steps": sorted_map_steps},
-            "mslp": {"format": "geojson", "unit": "hPa", "steps": sorted_map_steps},
-            "z500": {"format": "geojson", "unit": "dam", "steps": sorted_map_steps},
-            "precip_24h": {"format": "webp", "unit": "mm", "steps": [h for h in sorted_map_steps if h >= 24]},
-        },
+        "layers": build_manifest_layers(sorted_map_steps),
         "pathTemplate": f"v1/maps/gem_015/{run_id}/{{domain}}/{{layer}}_f{{step3}}.{{ext}}",
         "stations": {**station_meta, "stepsHours": STATION_STEPS},
         "attribution": "ECCC MSC Open Data & GeoNames (CC BY 4.0)",
