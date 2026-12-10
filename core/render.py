@@ -120,6 +120,28 @@ PALETTES = {
         (35.0,  145,  15,  65, 235),
         (42.0,   85,  10,  95, 240),
     ],
+    "t500": [
+        (-44.0, 225, 195, 255, 225),
+        (-38.0, 155,  75, 235, 225),
+        (-32.0,  65,  55, 220, 225),
+        (-26.0,  30, 125, 235, 220),
+        (-20.0,  55, 200, 230, 215),
+        (-15.0,  90, 210, 125, 215),
+        (-10.0, 230, 220,  60, 220),
+        (-5.0,  245, 130,  30, 225),
+        (0.0,   215,  45,  35, 230),
+    ],
+    "z500_fill": [
+        (500.0, 145,  60, 225, 220),
+        (516.0,  60,  65, 225, 220),
+        (528.0,  30, 125, 235, 215),
+        (540.0,  45, 195, 220, 215),
+        (552.0,  85, 205, 115, 215),
+        (564.0, 220, 220,  60, 215),
+        (576.0, 245, 145,  35, 220),
+        (588.0, 225,  55,  40, 225),
+        (600.0, 155,  25,  80, 230),
+    ],
 }
 
 LAYER_META = {
@@ -135,6 +157,8 @@ LAYER_META = {
     "snow_24h": ("webp", "cm", True),
     "mslp": ("geojson", "hPa", False),
     "z500": ("geojson", "dam", False),
+    "t500": ("webp", "°C", False),
+    "z500_fill": ("webp", "dam", False),
 }
 
 
@@ -308,8 +332,16 @@ def colorize_to_webp(grid: np.ndarray, palette_name: str, out_path: str, quality
     img.save(out_path, format="WEBP", quality=quality, method=4)
 
 
-def _detect_pressure_centers(z: np.ndarray, x_asc: np.ndarray, y_asc: np.ndarray) -> list[dict]:
-    """MSLP alanında yerel Yüksek (Y/H) ve Alçak (A/L) basınç merkezlerini GeoJSON Point olarak çıkarır."""
+def _detect_pressure_centers(
+    z: np.ndarray,
+    x_asc: np.ndarray,
+    y_asc: np.ndarray,
+    prop_name: str = "hpa",
+    high_min: float = 1016.0,
+    low_max: float = 1012.0,
+    min_prom: float = 1.1,
+) -> list[dict]:
+    """MSLP (hPa) veya Z500 (dam) alanında yerel Yüksek (Y/H) ve Alçak (A/L) merkezlerini çıkarır."""
     h, w = z.shape
     if h < 15 or w < 15:
         return []
@@ -345,7 +377,7 @@ def _detect_pressure_centers(z: np.ndarray, x_asc: np.ndarray, y_asc: np.ndarray
                         "kind": "center",
                         "type": "H" if is_high else "L",
                         "label": "Y" if is_high else "A",
-                        "hpa": int(round(val)),
+                        prop_name: int(round(val)),
                     },
                     "geometry": {
                         "type": "Point",
@@ -356,8 +388,8 @@ def _detect_pressure_centers(z: np.ndarray, x_asc: np.ndarray, y_asc: np.ndarray
             if len(kept) >= 6:
                 break
 
-    high_mask = inner & (z == max_f) & (z >= 1016.0) & ((z - local_mean) >= 1.1)
-    low_mask = inner & (z == min_f) & (z <= 1012.0) & ((local_mean - z) >= 1.1)
+    high_mask = inner & (z == max_f) & (z >= high_min) & ((z - local_mean) >= min_prom)
+    low_mask = inner & (z == min_f) & (z <= low_max) & ((local_mean - z) >= min_prom)
     _pick(high_mask, is_high=True)
     _pick(low_mask, is_high=False)
     return centers
@@ -372,6 +404,9 @@ def export_contours_geojson(
     prop_name: str = "hpa",
     sigma: float = 1.6,
     detect_centers: bool = False,
+    high_min: float = 1016.0,
+    low_max: float = 1012.0,
+    min_prom: float = 1.1,
 ) -> None:
     stride = max(1, field_2d.shape[1] // 300)
     z_raw = field_2d[::-stride, ::stride]
@@ -406,17 +441,20 @@ def export_contours_geojson(
             )
 
     if detect_centers:
-        features.extend(_detect_pressure_centers(z, x_asc, y_asc))
+        features.extend(
+            _detect_pressure_centers(
+                z, x_asc, y_asc,
+                prop_name=prop_name, high_min=high_min, low_max=low_max, min_prom=min_prom,
+            )
+        )
 
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump({"type": "FeatureCollection", "features": features}, f, separators=(",", ":"))
-
 
 def export_isobars_geojson(
     mslp_hpa: np.ndarray, lons: np.ndarray, lats: np.ndarray, out_path: str, step_hpa: int = 4
 ) -> None:
     export_contours_geojson(mslp_hpa, lons, lats, out_path, step=step_hpa, prop_name="hpa", detect_centers=True)
-
 
 def render_step_maps(
     model_key: str,
@@ -428,12 +466,11 @@ def render_step_maps(
     upload_queue: list[tuple[str, str, str, int]],
     rendered_layers: set[str] | None = None,
 ) -> None:
-    """
-    Tüm 5 model için ortak 12 katmanlı harita üretici:
-    WebP: t850, t2m, wind10m, jet300, cape, tcc, rh850, snow_level, precip_24h, snow_24h
-    GeoJSON: mslp (Y/A merkezleri dahil), z500
-    """
-    webp_layers = ("t850", "t2m", "wind10m", "jet300", "cape", "tcc", "rh850", "snow_level", "precip_24h", "snow_24h")
+    webp_layers = (
+        "t850", "t500", "z500_fill", "t2m",
+        "wind10m", "jet300", "cape", "tcc", "rh850",
+        "snow_level", "precip_24h", "snow_24h",
+    )
     for dom_name, reg in regridders.items():
         prefix = f"v1/maps/{model_key}/{run_id}/{dom_name}"
 
@@ -451,7 +488,9 @@ def render_step_maps(
         if mslp is not None:
             out_p = os.path.join(tmpdir, f"{dom_name}_mslp_f{step:03d}.geojson")
             export_contours_geojson(
-                reg.apply(mslp), reg.lons, reg.lats, out_p, step=4, prop_name="hpa", detect_centers=True
+                reg.apply(mslp), reg.lons, reg.lats, out_p,
+                step=4, prop_name="hpa", detect_centers=True,
+                high_min=1016.0, low_max=1012.0, min_prom=1.1,
             )
             upload_queue.append((out_p, f"{prefix}/mslp_f{step:03d}.geojson", "application/geo+json", 21600))
             if rendered_layers is not None:
@@ -460,11 +499,14 @@ def render_step_maps(
         z500_dam = fields.get("z500_dam")
         if z500_dam is not None:
             out_p = os.path.join(tmpdir, f"{dom_name}_z500_f{step:03d}.geojson")
-            export_contours_geojson(reg.apply(z500_dam), reg.lons, reg.lats, out_p, step=4, prop_name="dam")
+            export_contours_geojson(
+                reg.apply(z500_dam), reg.lons, reg.lats, out_p,
+                step=4, prop_name="dam", detect_centers=True,
+                high_min=560.0, low_max=556.0, min_prom=2.0,
+            )
             upload_queue.append((out_p, f"{prefix}/z500_f{step:03d}.geojson", "application/geo+json", 21600))
             if rendered_layers is not None:
                 rendered_layers.add("z500")
-
 
 def build_manifest_layers(sorted_map_steps: list[int], available_layers: set[str] | None = None) -> dict:
     steps_24h = [h for h in sorted_map_steps if h >= 24]
