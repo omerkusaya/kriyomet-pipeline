@@ -78,7 +78,6 @@ def slugify(text: str) -> str:
     s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")
     return s or "unknown"
 
-
 def _parse_int(val: str, fallback: int = 0) -> int:
     try:
         return int(val)
@@ -86,9 +85,20 @@ def _parse_int(val: str, fallback: int = 0) -> int:
         return fallback
 
 
+def _parse_elev(elev_str: str, dem_str: str) -> int:
+    for raw in (elev_str, dem_str):
+        try:
+            v = int(raw)
+            if v > -500:
+                return max(0, v)
+        except (ValueError, TypeError):
+            continue
+    return 0
+
+
 def build_station_catalog(eu_bbox: tuple[float, float, float, float] = (-12.0, 32.0, 48.0, 66.0)) -> list[dict]:
     sess = requests.Session()
-    sess.headers.update({"User-Agent": "Kriyomet-Pipeline/2.3"})
+    sess.headers.update({"User-Agent": "Kriyomet-Pipeline/2.4"})
 
     r_adm1 = sess.get(GEONAMES_ADMIN1_URL, timeout=60)
     r_adm1.raise_for_status()
@@ -102,35 +112,77 @@ def build_station_catalog(eu_bbox: tuple[float, float, float, float] = (-12.0, 3
     stations: list[dict] = []
     seen_ids: set[str] = set()
 
+    # 1) Türkiye: Önce tüm yerleşim merkezlerini (PPLC/PPLA/PPLA2/PPL) indeksle,
+    #    sonra ADM2 ilçe kayıtlarını kendi gerçek yerleşim merkezi koordinat & rakımına bağla.
     r_tr = sess.get(GEONAMES_TR_URL, timeout=90)
     r_tr.raise_for_status()
+    adm2_rows: list[list[str]] = []
+    ppl_by_adm2: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    ppl_by_name: dict[tuple[str, str], list[dict]] = defaultdict(list)
+
+    seat_rank = {"PPLC": 4, "PPLA": 3, "PPLA2": 3, "PPLA3": 2, "PPL": 1}
+
     with zipfile.ZipFile(io.BytesIO(r_tr.content)) as zf:
         with zf.open("TR.txt") as f:
             for raw_line in f:
                 cols = raw_line.decode("utf-8", errors="ignore").rstrip("\n").split("\t")
-                if len(cols) < 17 or cols[7] != "ADM2":
+                if len(cols) < 17:
                     continue
-                gid = f"tr-{cols[0]}"
-                if gid in seen_ids:
-                    continue
-                seen_ids.add(gid)
-
-                raw_name = re.sub(r"\s+(İlçesi|Ilcesi|District)$", "", cols[1], flags=re.I).strip()
-                prov = admin1_map.get(f"TR.{cols[10]}", "Türkiye")
-                elev = _parse_int(cols[15], _parse_int(cols[16], 0))
-                stations.append(
-                    {
-                        "id": gid,
-                        "name": raw_name,
-                        "parent": prov,
-                        "cc": "TR",
-                        "lat": round(float(cols[4]), 4),
-                        "lon": round(float(cols[5]), 4),
-                        "elev": max(0, elev),
-                        "group": f"tr/{slugify(prov)}",
-                        "kind": "district",
+                fclass, fcode = cols[6], cols[7]
+                if fcode == "ADM2":
+                    adm2_rows.append(cols)
+                elif fclass == "P" and fcode in seat_rank:
+                    rec = {
+                        "slug": slugify(cols[1]),
+                        "rank": seat_rank[fcode],
+                        "pop": _parse_int(cols[14], 0),
+                        "lat": float(cols[4]),
+                        "lon": float(cols[5]),
+                        "elev": _parse_elev(cols[15], cols[16]),
                     }
-                )
+                    adm1, adm2 = cols[10], cols[11]
+                    if adm2:
+                        ppl_by_adm2[(adm1, adm2)].append(rec)
+                    ppl_by_name[(adm1, rec["slug"])].append(rec)
+
+    for cols in adm2_rows:
+        gid = f"tr-{cols[0]}"
+        if gid in seen_ids:
+            continue
+        seen_ids.add(gid)
+
+        raw_name = re.sub(r"\s+(İlçesi|Ilcesi|District)$", "", cols[1], flags=re.I).strip()
+        name_slug = slugify(raw_name)
+        adm1, adm2 = cols[10], cols[11]
+        prov = admin1_map.get(f"TR.{adm1}", "Türkiye")
+
+        lat = float(cols[4])
+        lon = float(cols[5])
+        elev = _parse_elev(cols[15], cols[16])
+
+        # Gerçek ilçe merkezini seç (ilçe sınırı içindeki ana yerleşim; 60 km güvenlik filtresiyle)
+        cands = ppl_by_adm2.get((adm1, adm2), []) or ppl_by_name.get((adm1, name_slug), [])
+        nearby = [c for c in cands if abs(c["lat"] - lat) < 0.6 and abs(c["lon"] - lon) < 0.7]
+        if nearby:
+            best = max(
+                nearby,
+                key=lambda c: (1 if c["slug"] == name_slug else 0, c["rank"], c["pop"]),
+            )
+            lat, lon, elev = best["lat"], best["lon"], best["elev"]
+
+        stations.append(
+            {
+                "id": gid,
+                "name": raw_name,
+                "parent": prov,
+                "cc": "TR",
+                "lat": round(lat, 4),
+                "lon": round(lon, 4),
+                "elev": elev,
+                "group": f"tr/{slugify(prov)}",
+                "kind": "district",
+            }
+        )
 
     for m in TR_MOUNTAINS:
         stations.append(m)
@@ -162,7 +214,7 @@ def build_station_catalog(eu_bbox: tuple[float, float, float, float] = (-12.0, 3
                 seen_ids.add(gid)
 
                 region = admin1_map.get(f"{cc}.{cols[10]}", cc)
-                elev = _parse_int(cols[15], _parse_int(cols[16], 0))
+                elev = _parse_elev(cols[15], cols[16])
                 stations.append(
                     {
                         "id": gid,
@@ -171,7 +223,7 @@ def build_station_catalog(eu_bbox: tuple[float, float, float, float] = (-12.0, 3
                         "cc": cc,
                         "lat": round(lat, 4),
                         "lon": round(lon, 4),
-                        "elev": max(0, elev),
+                        "elev": elev,
                         "group": f"eu/{cc.lower()}",
                         "kind": "capital" if fcode == "PPLC" else "city",
                     }
@@ -179,7 +231,6 @@ def build_station_catalog(eu_bbox: tuple[float, float, float, float] = (-12.0, 3
 
     stations.sort(key=lambda x: (0 if x["cc"] == "TR" else 1, x["group"], x["name"]))
     return stations
-
 
 class RegularGridStationSampler:
     def __init__(self, lats_asc: np.ndarray, lons_asc: np.ndarray, stations: list[dict]):
