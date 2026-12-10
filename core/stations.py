@@ -16,6 +16,33 @@ from core.r2 import upload_files_parallel, upload_json
 GEONAMES_TR_URL = "https://download.geonames.org/export/dump/TR.zip"
 GEONAMES_CITIES_URL = "https://download.geonames.org/export/dump/cities15000.zip"
 GEONAMES_ADMIN1_URL = "https://download.geonames.org/export/dump/admin1CodesASCII.txt"
+R2_PUBLIC_BASE = os.environ.get("R2_PUBLIC_URL", "https://pub-ac6e8578a37544c58b85caf95c2f568a.r2.dev").rstrip("/")
+
+STATION_VAR_NAMES = [
+    "t2m", "td2m", "rh2m", "mslp", "precip", "w10", "wdir10", "gust10", "tcc", "swrad", "cape",
+    "t925", "t850", "t700", "t500", "t300",
+    "gh925", "gh850", "gh700", "gh500", "gh300",
+    "rh925", "rh850", "rh700", "rh500", "rh300",
+    "w925", "wd925", "w850", "wd850", "w700", "wd700", "w500", "wd500", "w300", "wd300",
+]
+
+# Run karşılaştırma (00Z vs 06Z vs 12Z) için hafif 3 saatlik arşiv değişkenleri
+HISTORY_VARS = (
+    "t2m", "td2m", "rh2m", "precip", "w10", "swrad",
+    "t925", "t850", "t700", "t500", "gh925", "gh850", "gh700", "gh500",
+)
+
+STATION_UNITS = {
+    "t2m": "°C", "td2m": "°C", "rh2m": "%", "mslp": "hPa",
+    "precip": "mm", "w10": "km/sa", "wdir10": "deg", "gust10": "km/sa",
+    "tcc": "%", "swrad": "W/m²", "cape": "J/kg",
+    "t925": "°C", "t850": "°C", "t700": "°C", "t500": "°C", "t300": "°C",
+    "gh925": "m", "gh850": "m", "gh700": "m", "gh500": "m", "gh300": "m",
+    "rh925": "%", "rh850": "%", "rh700": "%", "rh500": "%", "rh300": "%",
+    "w925": "km/sa", "wd925": "deg", "w850": "km/sa", "wd850": "deg",
+    "w700": "km/sa", "wd700": "deg", "w500": "km/sa", "wd500": "deg",
+    "w300": "km/sa", "wd300": "deg",
+}
 
 EU_COUNTRIES = {
     "AL", "AD", "AT", "BA", "BE", "BG", "BY", "CH", "CY", "CZ", "DE", "DK",
@@ -60,12 +87,8 @@ def _parse_int(val: str, fallback: int = 0) -> int:
 
 
 def build_station_catalog(eu_bbox: tuple[float, float, float, float] = (-12.0, 32.0, 48.0, 66.0)) -> list[dict]:
-    """
-    GeoNames açık verisinden (CC BY 4.0) Türkiye'nin tüm ilçelerini + dağ merkezlerini
-    ve Avrupa'nın kapsama alanı içindeki 30.000+ nüfuslu şehirlerini derler.
-    """
     sess = requests.Session()
-    sess.headers.update({"User-Agent": "Kriyomet-Pipeline/2.0"})
+    sess.headers.update({"User-Agent": "Kriyomet-Pipeline/2.3"})
 
     r_adm1 = sess.get(GEONAMES_ADMIN1_URL, timeout=60)
     r_adm1.raise_for_status()
@@ -85,9 +108,7 @@ def build_station_catalog(eu_bbox: tuple[float, float, float, float] = (-12.0, 3
         with zf.open("TR.txt") as f:
             for raw_line in f:
                 cols = raw_line.decode("utf-8", errors="ignore").rstrip("\n").split("\t")
-                if len(cols) < 17:
-                    continue
-                if cols[7] != "ADM2":
+                if len(cols) < 17 or cols[7] != "ADM2":
                     continue
                 gid = f"tr-{cols[0]}"
                 if gid in seen_ids:
@@ -161,8 +182,6 @@ def build_station_catalog(eu_bbox: tuple[float, float, float, float] = (-12.0, 3
 
 
 class RegularGridStationSampler:
-    """Düzenli (lat, lon) 2D ızgaradan ~4.765 noktayı vektörel olarak <1 ms'de örnekler."""
-
     def __init__(self, lats_asc: np.ndarray, lons_asc: np.ndarray, stations: list[dict]):
         st_lats = np.array([s["lat"] for s in stations], dtype=np.float64)
         st_lons = np.array([s["lon"] for s in stations], dtype=np.float64)
@@ -182,8 +201,6 @@ class RegularGridStationSampler:
 
 
 class IcosahedralStationSampler:
-    """ICON üçgen ızgarasından (CLAT/CLON) ~4.765 noktayı 3B küresel IDW ile <1 ms'de örnekler."""
-
     def __init__(self, clat: np.ndarray, clon: np.ndarray, stations: list[dict]):
         def _xyz(lat_d, lon_d):
             la, lo = np.deg2rad(lat_d), np.deg2rad(lon_d)
@@ -207,6 +224,23 @@ class IcosahedralStationSampler:
     def sample(self, raw_values: np.ndarray) -> np.ndarray:
         sub = raw_values[self.src_idx]
         return np.sum(sub[self.nn] * self.weights, axis=1)
+
+
+def _merge_recent_runs(model: str, run_id: str, run_iso: str, hist_steps: list[int], max_keep: int = 4) -> list[dict]:
+    """R2'deki önceki manifestten recentRuns geçmişini okuyup yeni run'ı başa ekler."""
+    prev_runs: list[dict] = []
+    try:
+        resp = requests.get(f"{R2_PUBLIC_BASE}/v1/manifests/{model}.json", timeout=10)
+        if resp.status_code == 200:
+            data = resp.json()
+            prev_runs = data.get("stations", {}).get("recentRuns", []) or []
+    except Exception:
+        prev_runs = []
+
+    current = {"runId": run_id, "runIso": run_iso, "stepsHours": hist_steps}
+    merged = [current] + [r for r in prev_runs if isinstance(r, dict) and r.get("runId") != run_id]
+    merged.sort(key=lambda r: r.get("runIso", ""), reverse=True)
+    return merged[:max_keep]
 
 
 def upload_station_outputs(
@@ -237,58 +271,101 @@ def upload_station_outputs(
         groups[st["group"]].append(idx)
 
     upload_queue: list[tuple[str, str, str, int]] = []
-    round_1 = {"t2m", "td2m", "mslp", "precip", "w10", "gust10", "t925", "t850", "t700", "t500"}
-    round_0 = {"rh2m", "wdir10", "tcc", "swrad", "gh925", "gh850", "gh700", "gh500", "rh850", "rh700"}
+    round_1 = {"t2m", "td2m", "mslp", "precip", "w10", "gust10", "t925", "t850", "t700", "t500", "t300"}
+    round_0 = {
+        "rh2m", "wdir10", "tcc", "swrad", "cape",
+        "gh925", "gh850", "gh700", "gh500", "gh300",
+        "rh925", "rh850", "rh700", "rh500", "rh300",
+        "w925", "wd925", "w850", "wd850", "w700", "wd700", "w500", "wd500", "w300", "wd300",
+    }
+
+    # 3 saatlik hafif run arşivi için indeksler ve yağış kütle toplama haritası
+    hist_indices = [i for i, h in enumerate(steps_hours) if h % 3 == 0]
+    hist_steps = [steps_hours[i] for i in hist_indices]
+
+    def _fmt(arr: np.ndarray, var_name: str) -> list:
+        if var_name in round_0:
+            return [None if np.isnan(v) else int(round(float(v))) for v in arr]
+        if var_name in round_1:
+            return [None if np.isnan(v) else round(float(v), 1) for v in arr]
+        return [None if np.isnan(v) else round(float(v), 2) for v in arr]
 
     for group_key, indices in groups.items():
         group_stations = {}
+        hist_stations = {}
+
         for idx in indices:
             st = stations[idx]
             vars_out = {}
+            hist_vars_out = {}
+
             for var_name, mat in series_by_var.items():
                 col = mat[:, idx]
-                if var_name in round_0:
-                    vars_out[var_name] = [None if np.isnan(v) else int(round(float(v))) for v in col]
-                elif var_name in round_1:
-                    vars_out[var_name] = [None if np.isnan(v) else round(float(v), 1) for v in col]
-                else:
-                    vars_out[var_name] = [None if np.isnan(v) else round(float(v), 2) for v in col]
+                vars_out[var_name] = _fmt(col, var_name)
+
+                if var_name in HISTORY_VARS:
+                    if var_name == "precip":
+                        agg = []
+                        for k, hi in enumerate(hist_indices):
+                            if k == 0:
+                                agg.append(0.0)
+                            else:
+                                sl = col[hist_indices[k - 1] + 1 : hi + 1]
+                                agg.append(None if np.all(np.isnan(sl)) else round(float(np.nansum(sl)), 1))
+                        hist_vars_out[var_name] = agg
+                    else:
+                        hist_vars_out[var_name] = _fmt(col[hist_indices], var_name)
 
             m_elev = None if np.isnan(model_elev_m[idx]) else int(round(float(model_elev_m[idx])))
-            group_stations[st["id"]] = {
+            base_st = {
                 "name": st["name"],
                 "lat": st["lat"],
                 "lon": st["lon"],
                 "elev": st["elev"],
                 "modelElev": m_elev,
-                "vars": vars_out,
             }
+            group_stations[st["id"]] = {**base_st, "vars": vars_out}
+            hist_stations[st["id"]] = {**base_st, "vars": hist_vars_out}
 
+        safe_fname = group_key.replace("/", "_") + ".json"
+
+        # 1) Güncel tam veri (36 değişken, tam saatlik)
         payload = {
-            "schemaVersion": "1.0",
+            "schemaVersion": "1.1",
             "model": model,
             "runIso": run_iso,
             "runId": run_id,
             "stepsHours": steps_hours,
-            "units": {
-                "t2m": "°C", "td2m": "°C", "rh2m": "%", "mslp": "hPa",
-                "precip": "mm", "w10": "km/sa", "wdir10": "deg", "gust10": "km/sa",
-                "tcc": "%", "swrad": "W/m²", "t925": "°C", "t850": "°C", "t700": "°C", "t500": "°C",
-                "gh925": "m", "gh850": "m", "gh700": "m", "gh500": "m", "rh850": "%", "rh700": "%",
-            },
+            "units": {k: STATION_UNITS.get(k, "") for k in series_by_var.keys()},
             "stations": group_stations,
         }
-        safe_fname = group_key.replace("/", "_") + ".json"
         local_path = os.path.join(tmpdir, safe_fname)
         with open(local_path, "w", encoding="utf-8") as f:
             json.dump(payload, f, separators=(",", ":"))
+        upload_queue.append((local_path, f"v1/stations/{model}/{group_key}.json", "application/json", 14400))
 
-        r2_key = f"v1/stations/{model}/{group_key}.json"
-        upload_queue.append((local_path, r2_key, "application/json", 14400))
+        # 2) Run karşılaştırma arşivi (14 temel değişken, 3 saatlik, 2 gün sonra R2 Lifecycle temizler)
+        hist_payload = {
+            "schemaVersion": "1.1",
+            "model": model,
+            "runIso": run_iso,
+            "runId": run_id,
+            "stepsHours": hist_steps,
+            "stations": hist_stations,
+        }
+        hist_local = os.path.join(tmpdir, f"hist_{safe_fname}")
+        with open(hist_local, "w", encoding="utf-8") as f:
+            json.dump(hist_payload, f, separators=(",", ":"))
+        upload_queue.append(
+            (hist_local, f"v1/stations_runs/{model}/{run_id}/{group_key}.json", "application/json", 86400)
+        )
 
     upload_files_parallel(upload_queue, max_workers=12)
+    recent_runs = _merge_recent_runs(model, run_id, run_iso, hist_steps, max_keep=4)
     return {
         "stationCount": len(stations),
         "groupCount": len(groups),
         "pathTemplate": f"v1/stations/{model}/{{group}}.json",
+        "runPathTemplate": f"v1/stations_runs/{model}/{{runId}}/{{group}}.json",
+        "recentRuns": recent_runs,
     }
