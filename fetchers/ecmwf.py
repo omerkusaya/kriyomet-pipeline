@@ -216,7 +216,7 @@ def _decode_messages_cropped(messages: list[bytes]) -> tuple[np.ndarray, np.ndar
 
 
 def fetch_step(mirrors: list[tuple[str, str]], run_dt: datetime, step: int):
-    sfc_params = SFC_INSTANT | ({"z"} if step == 0 else SFC_ACCUM)
+    sfc_params = SFC_INSTANT | ({"z", "skt"} if step == 0 else SFC_ACCUM)
     sfc_msgs = _fetch_selected_messages(mirrors, run_dt, step, "sfc", sfc_params)
     pl_msgs = _fetch_selected_messages(mirrors, run_dt, step, "pl", PL_PARAMS, PL_LEVELS_STR)
     lats, lons, fields = _decode_messages_cropped(sfc_msgs + pl_msgs)
@@ -286,6 +286,38 @@ def main():
                     if z_sfc is not None:
                         orog_grid = (z_sfc / 9.80665).astype(np.float32)
                         model_elev_m = sampler.sample(orog_grid).astype(np.float32)
+                        skt_raw, _ = _get_field(fields, ["skt"])
+                        if skt_raw is not None:
+                            sea_pts = [
+                                ("marmara", "Marmara Denizi", 40.70, 28.20),
+                                ("west_blacksea", "Batı Karadeniz", 41.60, 31.50),
+                                ("east_blacksea", "Doğu Karadeniz", 41.40, 39.50),
+                                ("aegean", "Ege Denizi", 38.50, 26.10),
+                                ("mediterranean", "Akdeniz", 36.30, 31.50),
+                            ]
+                            seas_out = {}
+                            for key, label, slat, slon in sea_pts:
+                                r_i = int(np.argmin(np.abs(lats - slat)))
+                                c_i = int(np.argmin(np.abs(lons - slon)))
+                                val_k = float(skt_raw[r_i, c_i])
+                                if not np.isnan(val_k):
+                                    seas_out[key] = {
+                                        "name": label,
+                                        "lat": slat,
+                                        "lon": slon,
+                                        "sst": round(val_k - 273.15, 1),
+                                    }
+                            upload_json(
+                                "v1/marine/sst.json",
+                                {
+                                    "schemaVersion": "1.0",
+                                    "source": "ECMWF IFS 0.1° (skt)",
+                                    "runIso": run_iso,
+                                    "updatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                    "seas": seas_out,
+                                },
+                                max_age=14400,
+                            )
 
                 t2m_raw, _ = _get_field(fields, ["2t", "t2m"])
                 td2m_raw, _ = _get_field(fields, ["2d", "d2m"])
