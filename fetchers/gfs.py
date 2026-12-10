@@ -399,6 +399,8 @@ def main():
                         "gfs_025", run_id, step, regridders,
                         {
                             "t850": t_lv.get(850),
+                            "t500": t_lv.get(500),
+                            "z500_fill": gh_lv[500] / 10.0 if 500 in gh_lv else None,
                             "t2m": t2m_c,
                             "wind10m": w10_kmh,
                             "jet300": w_lv.get(300),
