@@ -104,52 +104,61 @@ def detect_latest_run() -> tuple[datetime, str, dict[str, str]]:
 def _decode_all_members(raw_bytes: bytes, crop_cache: dict) -> tuple[dict[str, np.ndarray], str]:
     members_arr: dict[str, np.ndarray] = {}
     units_out = ""
-    bio = io.BytesIO(raw_bytes)
-    while True:
-        gid = eccodes.codes_grib_new_from_file(bio)
-        if gid is None:
-            break
-        try:
-            units_out = eccodes.codes_get(gid, "units")
-            try:
-                pert = int(eccodes.codes_get(gid, "perturbationNumber"))
-            except Exception:
-                pert = 0
-            try:
-                dtype = eccodes.codes_get(gid, "dataType")
-            except Exception:
-                dtype = "cf" if pert == 0 else "pf"
-            mkey = "cf" if (dtype == "cf" or pert == 0) else f"pf{pert:02d}"
+    with tempfile.NamedTemporaryFile(suffix=".grib2") as tmp:
+        tmp.write(raw_bytes)
+        tmp.flush()
+        with open(tmp.name, "rb") as f:
+            while True:
+                gid = eccodes.codes_grib_new_from_file(f)
+                if gid is None:
+                    break
+                try:
+                    units_out = eccodes.codes_get(gid, "units")
+                    try:
+                        pert = int(eccodes.codes_get(gid, "perturbationNumber"))
+                    except Exception:
+                        pert = 0
+                    try:
+                        dtype = eccodes.codes_get(gid, "dataType")
+                    except Exception:
+                        dtype = "cf" if pert == 0 else "pf"
+                    mkey = "cf" if (dtype == "cf" or pert == 0) else f"pf{pert:02d}"
 
-            ni = int(eccodes.codes_get(gid, "Ni"))
-            nj = int(eccodes.codes_get(gid, "Nj"))
-            vals = eccodes.codes_get_values(gid).astype(np.float32)
-            if eccodes.codes_get(gid, "bitmapPresent") == 1:
-                vals[vals == eccodes.codes_get(gid, "missingValue")] = np.nan
-            arr = vals.reshape(nj, ni)
-            lat1 = float(eccodes.codes_get(gid, "latitudeOfFirstGridPointInDegrees"))
-            lat2 = float(eccodes.codes_get(gid, "latitudeOfLastGridPointInDegrees"))
-            flip_lat = lat1 > lat2
+                    ni = int(eccodes.codes_get(gid, "Ni"))
+                    nj = int(eccodes.codes_get(gid, "Nj"))
+                    vals = eccodes.codes_get_values(gid).astype(np.float32)
+                    if eccodes.codes_get(gid, "bitmapPresent") == 1:
+                        vals[vals == eccodes.codes_get(gid, "missingValue")] = np.nan
+                    arr = vals.reshape(nj, ni)
+                    lat1 = float(eccodes.codes_get(gid, "latitudeOfFirstGridPointInDegrees"))
+                    lat2 = float(eccodes.codes_get(gid, "latitudeOfLastGridPointInDegrees"))
+                    flip_lat = lat1 > lat2
 
-            if "lats" not in crop_cache:
-                west, south, east, north = CROP_BBOX
-                lon1 = float(eccodes.codes_get(gid, "longitudeOfFirstGridPointInDegrees"))
-                di = float(eccodes.codes_get(gid, "iDirectionIncrementInDegrees"))
-                lats_raw = np.linspace(lat1, lat2, nj, dtype=np.float64)
-                lats_asc = lats_raw[::-1] if flip_lat else lats_raw
-                lons_raw = (lon1 + np.arange(ni, dtype=np.float64) * di) % 360.0
-                lons_180 = np.where(lons_raw > 180.0, lons_raw - 360.0, lons_raw)
-                lon_order = np.argsort(lons_180)
-                lons_asc = lons_180[lon_order]
-                lat_mask = (lats_asc >= south) & (lats_asc <= north)
-                lon_mask = (lons_asc >= west) & (lons_asc <= east)
-                crop_cache.update({"lats": lats_asc[lat_mask], "lons": lons_asc[lon_mask], "lon_order": lon_order, "lat_mask": lat_mask, "lon_mask": lon_mask})
+                    if "lats" not in crop_cache:
+                        west, south, east, north = CROP_BBOX
+                        lon1 = float(eccodes.codes_get(gid, "longitudeOfFirstGridPointInDegrees"))
+                        di = float(eccodes.codes_get(gid, "iDirectionIncrementInDegrees"))
+                        lats_raw = np.linspace(lat1, lat2, nj, dtype=np.float64)
+                        lats_asc = lats_raw[::-1] if flip_lat else lats_raw
+                        lons_raw = (lon1 + np.arange(ni, dtype=np.float64) * di) % 360.0
+                        lons_180 = np.where(lons_raw > 180.0, lons_raw - 360.0, lons_raw)
+                        lon_order = np.argsort(lons_180)
+                        lons_asc = lons_180[lon_order]
+                        lat_mask = (lats_asc >= south) & (lats_asc <= north)
+                        lon_mask = (lons_asc >= west) & (lons_asc <= east)
+                        crop_cache.update({
+                            "lats": lats_asc[lat_mask],
+                            "lons": lons_asc[lon_mask],
+                            "lon_order": lon_order,
+                            "lat_mask": lat_mask,
+                            "lon_mask": lon_mask,
+                        })
 
-            if flip_lat:
-                arr = arr[::-1, :]
-            members_arr[mkey] = arr[:, crop_cache["lon_order"]][crop_cache["lat_mask"], :][:, crop_cache["lon_mask"]]
-        finally:
-            eccodes.codes_release(gid)
+                    if flip_lat:
+                        arr = arr[::-1, :]
+                    members_arr[mkey] = arr[:, crop_cache["lon_order"]][crop_cache["lat_mask"], :][:, crop_cache["lon_mask"]]
+                finally:
+                    eccodes.codes_release(gid)
     return members_arr, units_out
 
 
