@@ -19,6 +19,7 @@ from core.render import (
     render_step_maps,
 )
 from core.stations import (
+    STATION_VAR_NAMES,
     RegularGridStationSampler,
     build_station_catalog,
     upload_station_outputs,
@@ -44,10 +45,10 @@ ALL_MAP_STEPS = (
     | set(range(264, 361, 24))
 )
 
-SFC_INSTANT = {"2t", "2d", "msl", "10u", "10v", "tcc"}
+SFC_INSTANT = {"2t", "2d", "msl", "10u", "10v", "tcc", "mucape", "cape"}
 SFC_ACCUM = {"tp", "ssrd", "10fg", "10fg3"}
-PL_PARAMS = {"t", "gh", "r"}
-PL_LEVELS = (925, 850, 700, 500)
+PL_PARAMS = {"t", "gh", "r", "u", "v"}
+PL_LEVELS = (925, 850, 700, 500, 300)
 PL_LEVELS_STR = {str(lv) for lv in PL_LEVELS}
 
 _THREAD_LOCAL = threading.local()
@@ -56,7 +57,7 @@ _THREAD_LOCAL = threading.local()
 def _get_session() -> requests.Session:
     if not hasattr(_THREAD_LOCAL, "session"):
         s = requests.Session()
-        s.headers.update({"User-Agent": "Kriyomet-Pipeline/2.2 (CC-BY-4.0 ECMWF Open Data)"})
+        s.headers.update({"User-Agent": "Kriyomet-Pipeline/2.3 (CC-BY-4.0 ECMWF Open Data)"})
         _THREAD_LOCAL.session = s
     return _THREAD_LOCAL.session
 
@@ -89,7 +90,6 @@ def _http_get_with_fallback(mirrors: list[tuple[str, str]], rel_path: str, heade
 
 
 def detect_latest_completed_run() -> tuple[list[tuple[str, str]], datetime, int]:
-    """00/06/12/18Z arasında tamamlanmış en yeni run'ı bulur (00/12Z -> 360h, 06/18Z -> 144h)."""
     now = datetime.now(timezone.utc)
     base_hour = (now.hour // 6) * 6
     latest_candidate = now.replace(hour=base_hour, minute=0, second=0, microsecond=0)
@@ -224,9 +224,10 @@ def fetch_step(mirrors: list[tuple[str, str]], run_dt: datetime, step: int):
 
 
 def _get_field(fields: dict, short_names: list[str], level: int | None = None):
-    for (s, _lt, lv), (arr, units) in fields.items():
-        if s in short_names and (level is None or lv == level):
-            return arr, units
+    for name in short_names:
+        for (s, _lt, lv), (arr, units) in fields.items():
+            if s == name and (level is None or lv == level):
+                return arr, units
     return None, ""
 
 
@@ -240,10 +241,7 @@ def main():
     run_iso = run_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     run_id = run_dt.strftime("%Y%m%d_%Hz")
 
-    if max_step == 360:
-        station_steps = list(range(0, 145, 3)) + list(range(150, 361, 6))
-    else:
-        station_steps = list(range(0, 145, 3))
+    station_steps = list(range(0, 145, 3)) + list(range(150, 361, 6)) if max_step == 360 else list(range(0, 145, 3))
     map_steps = {h for h in ALL_MAP_STEPS if h <= max_step}
 
     stations = build_station_catalog()
@@ -251,11 +249,7 @@ def main():
     n_steps = len(station_steps)
     print(f"[ECMWF 0.1°] Katalog: {n_st} konum | {n_steps} istasyon adimi | {len(map_steps)} harita adimi", flush=True)
 
-    var_names = [
-        "t2m", "td2m", "rh2m", "mslp", "precip", "w10", "wdir10", "gust10", "tcc", "swrad",
-        "t925", "t850", "t700", "t500", "gh925", "gh850", "gh700", "gh500", "rh850", "rh700",
-    ]
-    series_by_var = {v: np.full((n_steps, n_st), np.nan, dtype=np.float32) for v in var_names}
+    series_by_var = {v: np.full((n_steps, n_st), np.nan, dtype=np.float32) for v in STATION_VAR_NAMES}
     model_elev_m = np.full(n_st, np.nan, dtype=np.float32)
 
     regridders = None
@@ -267,6 +261,7 @@ def main():
     snow_cum = None
     prev_ssrd_grid = None
     prev_step = 0
+    rendered_layers: set[str] = set()
     map_upload_queue: list[tuple[str, str, str, int]] = []
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -299,6 +294,7 @@ def main():
                 v10_raw, _ = _get_field(fields, ["10v", "v10"])
                 tcc_raw, tcc_u = _get_field(fields, ["tcc"])
                 gust_raw, _ = _get_field(fields, ["10fg3", "fg310", "10fg", "fg10"])
+                cape_raw, _ = _get_field(fields, ["mucape", "cape"])
 
                 t2m_c = t2m_raw - 273.15
                 td2m_c = td2m_raw - 273.15
@@ -306,17 +302,32 @@ def main():
                 mslp_hpa = msl_raw / 100.0
                 w10_kmh = np.hypot(u10_raw, v10_raw) * 3.6
                 wdir10 = (np.rad2deg(np.arctan2(-u10_raw, -v10_raw)) + 360.0) % 360.0
-                tcc_pct = tcc_raw * 100.0 if (tcc_u in ("(0 - 1)", "1") or float(np.nanmax(tcc_raw)) <= 1.05) else tcc_raw
+                tcc_pct = np.clip(
+                    tcc_raw * 100.0 if (tcc_u in ("(0 - 1)", "1") or float(np.nanmax(tcc_raw)) <= 1.05) else tcc_raw,
+                    0.0, 100.0,
+                )
+                cape_val = np.maximum(0.0, cape_raw) if cape_raw is not None else None
 
                 t_lv: dict[int, np.ndarray] = {}
                 gh_lv: dict[int, np.ndarray] = {}
+                rh_lv: dict[int, np.ndarray] = {}
+                w_lv: dict[int, np.ndarray] = {}
+                wd_lv: dict[int, np.ndarray] = {}
                 for lv in PL_LEVELS:
                     t_raw, _ = _get_field(fields, ["t"], level=lv)
                     gh_raw, _ = _get_field(fields, ["gh"], level=lv)
+                    r_raw, _ = _get_field(fields, ["r"], level=lv)
+                    u_raw, _ = _get_field(fields, ["u"], level=lv)
+                    v_raw, _ = _get_field(fields, ["v"], level=lv)
                     if t_raw is not None:
                         t_lv[lv] = t_raw - 273.15
                     if gh_raw is not None:
                         gh_lv[lv] = gh_raw
+                    if r_raw is not None:
+                        rh_lv[lv] = np.clip(r_raw, 0.0, 100.0)
+                    if u_raw is not None and v_raw is not None:
+                        w_lv[lv] = np.hypot(u_raw, v_raw) * 3.6
+                        wd_lv[lv] = (np.rad2deg(np.arctan2(-u_raw, -v_raw)) + 360.0) % 360.0
 
                 if step == 0:
                     tp_cum = np.zeros_like(t2m_c)
@@ -354,16 +365,19 @@ def main():
                 series_by_var["swrad"][step_idx] = sampler.sample(swrad)
                 if gust_raw is not None:
                     series_by_var["gust10"][step_idx] = sampler.sample(gust_raw * 3.6)
+                if cape_val is not None:
+                    series_by_var["cape"][step_idx] = sampler.sample(cape_val)
 
                 for lv in PL_LEVELS:
                     if lv in t_lv:
                         series_by_var[f"t{lv}"][step_idx] = sampler.sample(t_lv[lv])
                     if lv in gh_lv:
                         series_by_var[f"gh{lv}"][step_idx] = sampler.sample(gh_lv[lv])
-                for lv in (850, 700):
-                    r_lv, _ = _get_field(fields, ["r"], level=lv)
-                    if r_lv is not None:
-                        series_by_var[f"rh{lv}"][step_idx] = sampler.sample(r_lv)
+                    if lv in rh_lv:
+                        series_by_var[f"rh{lv}"][step_idx] = sampler.sample(rh_lv[lv])
+                    if lv in w_lv:
+                        series_by_var[f"w{lv}"][step_idx] = sampler.sample(w_lv[lv])
+                        series_by_var[f"wd{lv}"][step_idx] = sampler.sample(wd_lv[lv])
 
                 if step in map_steps:
                     precip_24h = np.maximum(0.0, tp_cum_cache[step] - tp_cum_cache[step - 24]) if (step >= 24 and (step - 24) in tp_cum_cache) else None
@@ -378,13 +392,17 @@ def main():
                             "t850": t_lv.get(850),
                             "t2m": t2m_c,
                             "wind10m": w10_kmh,
+                            "jet300": w_lv.get(300),
+                            "cape": cape_val,
+                            "tcc": tcc_pct,
+                            "rh850": rh_lv.get(850),
                             "snow_level": snow_lvl,
                             "precip_24h": precip_24h,
                             "snow_24h": snow_24h,
                             "mslp": mslp_hpa,
                             "z500_dam": gh_lv[500] / 10.0 if 500 in gh_lv else None,
                         },
-                        tmpdir, map_upload_queue,
+                        tmpdir, map_upload_queue, rendered_layers,
                     )
                     for old_k in [k for k in tp_cum_cache if k < step - 24]:
                         del tp_cum_cache[old_k]
@@ -395,7 +413,7 @@ def main():
         print(f"[ECMWF 0.1°] {len(map_upload_queue)} harita dosyasi R2'ye yukleniyor...", flush=True)
         upload_files_parallel(map_upload_queue, max_workers=12)
 
-        print("[ECMWF 0.1°] TR ilceleri + EU sehirleri R2'ye yukleniyor...", flush=True)
+        print("[ECMWF 0.1°] TR ilceleri + EU sehirleri + run arsivi R2'ye yukleniyor...", flush=True)
         station_meta = upload_station_outputs(
             model="ecmwf_01",
             run_iso=run_iso,
@@ -409,7 +427,7 @@ def main():
 
     sorted_map_steps = sorted(map_steps)
     manifest = {
-        "schemaVersion": "1.0",
+        "schemaVersion": "1.1",
         "model": "ecmwf_01",
         "label": "ECMWF IFS 0.1° (~9 km)",
         "runIso": run_iso,
@@ -421,13 +439,13 @@ def main():
             for k, v in DOMAINS.items()
         },
         "stepsHours": sorted_map_steps,
-        "layers": build_manifest_layers(sorted_map_steps),
+        "layers": build_manifest_layers(sorted_map_steps, rendered_layers),
         "pathTemplate": f"v1/maps/ecmwf_01/{run_id}/{{domain}}/{{layer}}_f{{step3}}.{{ext}}",
         "stations": {**station_meta, "stepsHours": station_steps},
         "attribution": "ECMWF Open Data (CC BY 4.0) & GeoNames (CC BY 4.0)",
     }
     upload_json("v1/manifests/ecmwf_01.json", manifest, max_age=300)
-    print(f"[ECMWF 0.1°] TAMAMLANDI! (+{max_step}h, {station_meta['stationCount']} nokta)", flush=True)
+    print(f"[ECMWF 0.1°] TAMAMLANDI! (+{max_step}h, {len(rendered_layers)} katman, {station_meta['stationCount']} nokta)", flush=True)
 
 
 if __name__ == "__main__":
