@@ -17,6 +17,7 @@ from core.render import (
     render_step_maps,
 )
 from core.stations import (
+    STATION_VAR_NAMES,
     RegularGridStationSampler,
     build_station_catalog,
     upload_station_outputs,
@@ -38,7 +39,8 @@ WEST_MASK = TARGET_LONS <= 42.0
 EAST_MASK = ~WEST_MASK
 
 ALL_MAP_STEPS = set(range(0, 49, 3)) | set(range(54, 103, 6))
-PL_LEVELS = {925, 850, 700, 500}
+CORE_PL_LEVELS = (925, 850, 700, 500)
+ALL_PL_LEVELS = (925, 850, 700, 500, 300)
 
 ALL_WINDOWS_01 = [
     (12, "000H012H"), (24, "013H024H"), (36, "025H036H"), (48, "037H048H"),
@@ -50,7 +52,7 @@ ALL_WINDOWS_025 = [
 ]
 
 SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": "Kriyomet-Pipeline/2.2 (Meteo-France Open Data)"})
+SESSION.headers.update({"User-Agent": "Kriyomet-Pipeline/2.3 (Meteo-France Open Data)"})
 
 
 def _pkg_url(base: str, run_iso: str, res_code: str, pkg: str, win: str) -> str:
@@ -58,7 +60,6 @@ def _pkg_url(base: str, run_iso: str, res_code: str, pkg: str, win: str) -> str:
 
 
 def detect_latest_completed_run() -> tuple[str, datetime, str, int]:
-    """SP1, SP2 ve IP1 paketlerinin tamamının mevcut olduğu en yeni run'ı doğrular."""
     now = datetime.now(timezone.utc)
     base_hour = (now.hour // 6) * 6
     latest_candidate = now.replace(hour=base_hour, minute=0, second=0, microsecond=0)
@@ -126,6 +127,7 @@ def _classify_message(gid, want_steps: set[int]) -> tuple[str | None, int]:
     short = eccodes.codes_get(gid, "shortName")
     levtype = eccodes.codes_get(gid, "typeOfLevel")
     level = int(eccodes.codes_get(gid, "level"))
+    is_3h = (end_step % 3 == 0)
 
     if levtype == "heightAboveGround":
         if level == 2:
@@ -144,7 +146,7 @@ def _classify_message(gid, want_steps: set[int]) -> tuple[str | None, int]:
                 return "gust10", end_step
     elif levtype == "meanSea" and short in ("prmsl", "msl"):
         return "mslp", end_step
-    elif levtype in ("surface", "entireAtmosphere"):
+    elif levtype in ("surface", "entireAtmosphere", "mostUnstableParcel", "atmosphereSingleLayer"):
         if short == "tp":
             return "precip", end_step
         if short in ("rain", "lsrr", "crr"):
@@ -155,15 +157,21 @@ def _classify_message(gid, want_steps: set[int]) -> tuple[str | None, int]:
             return "tcc", end_step
         if short in ("ssrd", "dswrf"):
             return "swrad", end_step
+        if short in ("cape", "mucape") and is_3h:
+            return "cape", end_step
         if short in ("z", "orog") and end_step == 0:
             return "orog", end_step
-    elif levtype == "isobaricInhPa" and level in PL_LEVELS:
-        if short == "t":
+    elif levtype == "isobaricInhPa" and level in ALL_PL_LEVELS:
+        if short == "t" and (level in CORE_PL_LEVELS or is_3h):
             return f"t{level}", end_step
-        if short in ("gh", "z"):
+        if short in ("gh", "z") and (level in CORE_PL_LEVELS or is_3h):
             return f"gh{level}", end_step
-        if short == "r":
+        if short == "r" and (level in (850, 700) or is_3h):
             return f"rh{level}", end_step
+        if short == "u" and is_3h:
+            return f"u{level}", end_step
+        if short == "v" and is_3h:
+            return f"v{level}", end_step
 
     return None, end_step
 
@@ -270,7 +278,6 @@ def main():
     lons_east = TARGET_LONS[EAST_MASK]
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        # Önce kritik SP1 ve IP1 paketlerini indir, sonra ikincil SP2'yi (opsiyonel korumalı) çek
         for pkg, is_opt in (("SP1", False), ("IP1", False), ("SP2", True)):
             for win in windows_01:
                 url = _pkg_url(base, run_iso, "01", pkg, win)
@@ -308,16 +315,12 @@ def main():
         }
         sampler = RegularGridStationSampler(TARGET_LATS, TARGET_LONS, stations)
 
-        var_names = [
-            "t2m", "td2m", "rh2m", "mslp", "precip", "w10", "wdir10", "gust10", "tcc", "swrad",
-            "t925", "t850", "t700", "t500", "gh925", "gh850", "gh700", "gh500", "rh850", "rh700",
-        ]
-        series_by_var = {v: np.full((n_steps, n_st), np.nan, dtype=np.float32) for v in var_names}
+        series_by_var = {v: np.full((n_steps, n_st), np.nan, dtype=np.float32) for v in STATION_VAR_NAMES}
         model_elev_m = np.full(n_st, np.nan, dtype=np.float32)
 
         orog_grid = None
         if ("orog", 0) in merged:
-            orog_grid = _to_meters(merged[("orog", 0)])
+            orog_grid = _to_meters(merged[("orog", 0)]).astype(np.float32)
             model_elev_m = sampler.sample(orog_grid).astype(np.float32)
 
         shape_2d = (len(TARGET_LATS), len(TARGET_LONS))
@@ -327,6 +330,7 @@ def main():
         snow_cum = np.zeros(shape_2d, dtype=np.float32)
         prev_ssrd = np.zeros(shape_2d, dtype=np.float32)
         prev_step = 0
+        rendered_layers: set[str] = set()
         map_upload_queue: list[tuple[str, str, str, int]] = []
 
         for step_idx, step in enumerate(station_steps):
@@ -356,8 +360,22 @@ def main():
                 series_by_var["w10"][step_idx] = sampler.sample(w10_kmh)
                 series_by_var["wdir10"][step_idx] = sampler.sample(wdir10)
 
-            t_lv = {lv: _to_celsius(merged[(f"t{lv}", step)]) for lv in PL_LEVELS if (f"t{lv}", step) in merged}
-            gh_lv = {lv: _to_meters(merged[(f"gh{lv}", step)]) for lv in PL_LEVELS if (f"gh{lv}", step) in merged}
+            tcc_pct = None
+            if ("tcc", step) in merged:
+                tcc_arr = merged[("tcc", step)]
+                tcc_pct = np.clip(tcc_arr * 100.0 if float(np.nanmax(tcc_arr)) <= 1.05 else tcc_arr, 0.0, 100.0)
+            cape_val = np.maximum(0.0, merged[("cape", step)]) if ("cape", step) in merged else None
+
+            t_lv = {lv: _to_celsius(merged[(f"t{lv}", step)]) for lv in ALL_PL_LEVELS if (f"t{lv}", step) in merged}
+            gh_lv = {lv: _to_meters(merged[(f"gh{lv}", step)]) for lv in ALL_PL_LEVELS if (f"gh{lv}", step) in merged}
+            rh_lv = {lv: np.clip(merged[(f"rh{lv}", step)], 0.0, 100.0) for lv in ALL_PL_LEVELS if (f"rh{lv}", step) in merged}
+            w_lv: dict[int, np.ndarray] = {}
+            wd_lv: dict[int, np.ndarray] = {}
+            for lv in ALL_PL_LEVELS:
+                if (f"u{lv}", step) in merged and (f"v{lv}", step) in merged:
+                    u_l, v_l = merged[(f"u{lv}", step)], merged[(f"v{lv}", step)]
+                    w_lv[lv] = np.hypot(u_l, v_l) * 3.6
+                    wd_lv[lv] = (np.rad2deg(np.arctan2(-u_l, -v_l)) + 360.0) % 360.0
 
             if step == 0:
                 tp_cum = np.zeros(shape_2d, dtype=np.float32)
@@ -404,19 +422,21 @@ def main():
                 series_by_var["swrad"][step_idx] = sampler.sample(swrad)
             if ("gust10", step) in merged:
                 series_by_var["gust10"][step_idx] = sampler.sample(merged[("gust10", step)] * 3.6)
-            if ("tcc", step) in merged:
-                tcc_arr = merged[("tcc", step)]
-                tcc_pct = tcc_arr * 100.0 if float(np.nanmax(tcc_arr)) <= 1.05 else tcc_arr
-                series_by_var["tcc"][step_idx] = sampler.sample(np.clip(tcc_pct, 0.0, 100.0))
+            if tcc_pct is not None:
+                series_by_var["tcc"][step_idx] = sampler.sample(tcc_pct)
+            if cape_val is not None:
+                series_by_var["cape"][step_idx] = sampler.sample(cape_val)
 
-            for lv in PL_LEVELS:
+            for lv in ALL_PL_LEVELS:
                 if lv in t_lv:
                     series_by_var[f"t{lv}"][step_idx] = sampler.sample(t_lv[lv])
                 if lv in gh_lv:
                     series_by_var[f"gh{lv}"][step_idx] = sampler.sample(gh_lv[lv])
-            for lv in (850, 700):
-                if (f"rh{lv}", step) in merged:
-                    series_by_var[f"rh{lv}"][step_idx] = sampler.sample(np.clip(merged[(f"rh{lv}", step)], 0.0, 100.0))
+                if lv in rh_lv:
+                    series_by_var[f"rh{lv}"][step_idx] = sampler.sample(rh_lv[lv])
+                if lv in w_lv:
+                    series_by_var[f"w{lv}"][step_idx] = sampler.sample(w_lv[lv])
+                    series_by_var[f"wd{lv}"][step_idx] = sampler.sample(wd_lv[lv])
 
             if step in map_steps:
                 precip_24h = np.maximum(0.0, tp_cum_cache[step] - tp_cum_cache[step - 24]) if (step >= 24 and (step - 24) in tp_cum_cache) else None
@@ -434,13 +454,17 @@ def main():
                         "t850": t_lv.get(850),
                         "t2m": t2m_c,
                         "wind10m": w10_kmh,
+                        "jet300": w_lv.get(300),
+                        "cape": cape_val,
+                        "tcc": tcc_pct,
+                        "rh850": rh_lv.get(850),
                         "snow_level": snow_lvl,
                         "precip_24h": precip_24h,
                         "snow_24h": snow_24h,
                         "mslp": mslp_hpa,
                         "z500_dam": gh_lv[500] / 10.0 if 500 in gh_lv else None,
                     },
-                    tmpdir, map_upload_queue,
+                    tmpdir, map_upload_queue, rendered_layers,
                 )
                 for old_k in [k for k in tp_cum_cache if k < step - 24]:
                     del tp_cum_cache[old_k]
@@ -449,7 +473,7 @@ def main():
         print(f"[ARPEGE] {len(map_upload_queue)} harita dosyasi R2'ye yukleniyor...", flush=True)
         upload_files_parallel(map_upload_queue, max_workers=12)
 
-        print("[ARPEGE] TR ilceleri + EU sehirleri R2'ye yukleniyor...", flush=True)
+        print("[ARPEGE] TR ilceleri + EU sehirleri + run arsivi R2'ye yukleniyor...", flush=True)
         station_meta = upload_station_outputs(
             model="arpege",
             run_iso=run_iso,
@@ -463,7 +487,7 @@ def main():
 
     sorted_map_steps = sorted(map_steps)
     manifest = {
-        "schemaVersion": "1.0",
+        "schemaVersion": "1.1",
         "model": "arpege",
         "label": "Météo-France ARPEGE 0.1° (~11 km)",
         "runIso": run_iso,
@@ -475,13 +499,13 @@ def main():
             for k, v in DOMAINS.items()
         },
         "stepsHours": sorted_map_steps,
-        "layers": build_manifest_layers(sorted_map_steps),
+        "layers": build_manifest_layers(sorted_map_steps, rendered_layers),
         "pathTemplate": f"v1/maps/arpege/{run_id}/{{domain}}/{{layer}}_f{{step3}}.{{ext}}",
         "stations": {**station_meta, "stepsHours": station_steps},
         "attribution": "Météo-France Open Data (Etalab 2.0) & GeoNames (CC BY 4.0)",
     }
     upload_json("v1/manifests/arpege.json", manifest, max_age=300)
-    print(f"[ARPEGE] TAMAMLANDI! (+{max_h}h, {station_meta['stationCount']} nokta)", flush=True)
+    print(f"[ARPEGE] TAMAMLANDI! (+{max_h}h, {len(rendered_layers)} katman, {station_meta['stationCount']} nokta)", flush=True)
 
 
 if __name__ == "__main__":
