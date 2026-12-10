@@ -19,6 +19,7 @@ from core.render import (
     render_step_maps,
 )
 from core.stations import (
+    STATION_VAR_NAMES,
     RegularGridStationSampler,
     build_station_catalog,
     upload_station_outputs,
@@ -37,7 +38,6 @@ DOMAINS = {
 
 CROP_BBOX = (-14.0, 30.0, 50.0, 68.0)
 
-# Tam vade: 0-120s saatlik (121 adım) + 123-384s 3 saatlik (88 adım) = 209 adım (16 gün)
 STATION_STEPS = list(range(0, 121, 1)) + list(range(123, 385, 3))
 MAP_STEPS = (
     set(range(0, 49, 3))
@@ -46,14 +46,15 @@ MAP_STEPS = (
     | set(range(264, 385, 24))
 )
 
-PL_LEVELS = (925, 850, 700, 500)
+CORE_PL_LEVELS = (925, 850, 700, 500)
+ALL_PL_LEVELS = (925, 850, 700, 500, 300)
 _THREAD_LOCAL = threading.local()
 
 
 def _get_session() -> requests.Session:
     if not hasattr(_THREAD_LOCAL, "session"):
         s = requests.Session()
-        s.headers.update({"User-Agent": "Kriyomet-Pipeline/2.2 (NOAA GFS Open Data)"})
+        s.headers.update({"User-Agent": "Kriyomet-Pipeline/2.3 (NOAA GFS Open Data)"})
         _THREAD_LOCAL.session = s
     return _THREAD_LOCAL.session
 
@@ -87,7 +88,6 @@ def _http_get_with_fallback(mirrors: list[tuple[str, str]], rel_path: str, heade
 
 
 def detect_latest_completed_run() -> tuple[list[tuple[str, str]], datetime]:
-    """Son 48 saatin 00/06/12/18Z run'ları içinde +384h (.idx) tamamlanmış en yenisini bulur."""
     now = datetime.now(timezone.utc)
     base_hour = (now.hour // 6) * 6
     latest_candidate = now.replace(hour=base_hour, minute=0, second=0, microsecond=0)
@@ -122,6 +122,7 @@ def _parse_gfs_idx(idx_text: str, step: int) -> list[tuple[str, int, int | None]
 
     selected: dict[str, tuple[int, int | None]] = {}
     apcp_candidates: list[tuple[int, int, int, int | None]] = []
+    is_3h = (step % 3 == 0)
 
     for i, (start, var, level, fcst) in enumerate(raw_entries):
         end = raw_entries[i + 1][0] - 1 if i + 1 < len(raw_entries) else None
@@ -141,6 +142,8 @@ def _parse_gfs_idx(idx_text: str, step: int) -> list[tuple[str, int, int | None]
             tag = "v10"
         elif var == "GUST" and level == "surface":
             tag = "gust10"
+        elif var == "CAPE" and level == "surface" and is_3h:
+            tag = "cape"
         elif var == "HGT" and level == "surface" and step == 0:
             tag = "orog"
         elif var == "TCDC" and level.startswith("entire atmosphere"):
@@ -158,14 +161,18 @@ def _parse_gfs_idx(idx_text: str, step: int) -> list[tuple[str, int, int | None]
             continue
         elif level.endswith(" mb"):
             lv_str = level[:-3]
-            if lv_str.isdigit() and int(lv_str) in PL_LEVELS:
+            if lv_str.isdigit() and int(lv_str) in ALL_PL_LEVELS:
                 lv = int(lv_str)
-                if var == "TMP":
+                if var == "TMP" and (lv in CORE_PL_LEVELS or is_3h):
                     tag = f"t{lv}"
-                elif var == "HGT":
+                elif var == "HGT" and (lv in CORE_PL_LEVELS or is_3h):
                     tag = f"gh{lv}"
-                elif var == "RH":
+                elif var == "RH" and (lv in (850, 700) or is_3h):
                     tag = f"rh{lv}"
+                elif var == "UGRD" and is_3h:
+                    tag = f"u{lv}"
+                elif var == "VGRD" and is_3h:
+                    tag = f"v{lv}"
 
         if tag and tag not in selected:
             selected[tag] = (start, end)
@@ -267,11 +274,7 @@ def main():
     n_steps = len(STATION_STEPS)
     print(f"[GFS 0.25°] Katalog: {n_st} konum | {n_steps} istasyon adimi | {len(MAP_STEPS)} harita adimi", flush=True)
 
-    var_names = [
-        "t2m", "td2m", "rh2m", "mslp", "precip", "w10", "wdir10", "gust10", "tcc", "swrad",
-        "t925", "t850", "t700", "t500", "gh925", "gh850", "gh700", "gh500", "rh850", "rh700",
-    ]
-    series_by_var = {v: np.full((n_steps, n_st), np.nan, dtype=np.float32) for v in var_names}
+    series_by_var = {v: np.full((n_steps, n_st), np.nan, dtype=np.float32) for v in STATION_VAR_NAMES}
     model_elev_m = np.full(n_st, np.nan, dtype=np.float32)
 
     regridders = None
@@ -281,6 +284,7 @@ def main():
     snow_cum_cache: dict[int, np.ndarray] = {}
     prev_tp_grid = None
     snow_cum = None
+    rendered_layers: set[str] = set()
     map_upload_queue: list[tuple[str, str, str, int]] = []
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -311,9 +315,19 @@ def main():
                 u10, v10 = fields["u10"], fields["v10"]
                 w10_kmh = np.hypot(u10, v10) * 3.6
                 wdir10 = (np.rad2deg(np.arctan2(-u10, -v10)) + 360.0) % 360.0
+                tcc_pct = np.clip(fields["tcc"], 0.0, 100.0) if "tcc" in fields else None
+                cape_val = np.maximum(0.0, fields["cape"]) if "cape" in fields else None
 
-                t_lv = {lv: fields[f"t{lv}"] - 273.15 for lv in PL_LEVELS if f"t{lv}" in fields}
-                gh_lv = {lv: fields[f"gh{lv}"] for lv in PL_LEVELS if f"gh{lv}" in fields}
+                t_lv = {lv: fields[f"t{lv}"] - 273.15 for lv in ALL_PL_LEVELS if f"t{lv}" in fields}
+                gh_lv = {lv: fields[f"gh{lv}"] for lv in ALL_PL_LEVELS if f"gh{lv}" in fields}
+                rh_lv = {lv: np.clip(fields[f"rh{lv}"], 0.0, 100.0) for lv in ALL_PL_LEVELS if f"rh{lv}" in fields}
+                w_lv: dict[int, np.ndarray] = {}
+                wd_lv: dict[int, np.ndarray] = {}
+                for lv in ALL_PL_LEVELS:
+                    if f"u{lv}" in fields and f"v{lv}" in fields:
+                        u_l, v_l = fields[f"u{lv}"], fields[f"v{lv}"]
+                        w_lv[lv] = np.hypot(u_l, v_l) * 3.6
+                        wd_lv[lv] = (np.rad2deg(np.arctan2(-u_l, -v_l)) + 360.0) % 360.0
 
                 if step == 0:
                     tp_cum = np.zeros_like(t2m_c)
@@ -354,21 +368,25 @@ def main():
                 series_by_var["wdir10"][step_idx] = sampler.sample(wdir10)
                 if "gust10" in fields:
                     series_by_var["gust10"][step_idx] = sampler.sample(fields["gust10"] * 3.6)
-                if "tcc" in fields:
-                    series_by_var["tcc"][step_idx] = sampler.sample(np.clip(fields["tcc"], 0.0, 100.0))
+                if tcc_pct is not None:
+                    series_by_var["tcc"][step_idx] = sampler.sample(tcc_pct)
+                if cape_val is not None:
+                    series_by_var["cape"][step_idx] = sampler.sample(cape_val)
                 if "swrad" in fields:
                     series_by_var["swrad"][step_idx] = sampler.sample(np.maximum(0.0, fields["swrad"]))
                 elif step == 0:
                     series_by_var["swrad"][step_idx] = 0.0
 
-                for lv in PL_LEVELS:
+                for lv in ALL_PL_LEVELS:
                     if lv in t_lv:
                         series_by_var[f"t{lv}"][step_idx] = sampler.sample(t_lv[lv])
                     if lv in gh_lv:
                         series_by_var[f"gh{lv}"][step_idx] = sampler.sample(gh_lv[lv])
-                for lv in (850, 700):
-                    if f"rh{lv}" in fields:
-                        series_by_var[f"rh{lv}"][step_idx] = sampler.sample(np.clip(fields[f"rh{lv}"], 0.0, 100.0))
+                    if lv in rh_lv:
+                        series_by_var[f"rh{lv}"][step_idx] = sampler.sample(rh_lv[lv])
+                    if lv in w_lv:
+                        series_by_var[f"w{lv}"][step_idx] = sampler.sample(w_lv[lv])
+                        series_by_var[f"wd{lv}"][step_idx] = sampler.sample(wd_lv[lv])
 
                 if step in MAP_STEPS:
                     precip_24h = np.maximum(0.0, tp_cum_all[step] - tp_cum_all[step - 24]) if (step >= 24 and (step - 24) in tp_cum_all) else None
@@ -383,13 +401,17 @@ def main():
                             "t850": t_lv.get(850),
                             "t2m": t2m_c,
                             "wind10m": w10_kmh,
+                            "jet300": w_lv.get(300),
+                            "cape": cape_val,
+                            "tcc": tcc_pct,
+                            "rh850": rh_lv.get(850),
                             "snow_level": snow_lvl,
                             "precip_24h": precip_24h,
                             "snow_24h": snow_24h,
                             "mslp": mslp_hpa,
                             "z500_dam": gh_lv[500] / 10.0 if 500 in gh_lv else None,
                         },
-                        tmpdir, map_upload_queue,
+                        tmpdir, map_upload_queue, rendered_layers,
                     )
 
                 for old_k in [k for k in tp_cum_all if k < step - 24]:
@@ -402,7 +424,7 @@ def main():
         print(f"[GFS 0.25°] {len(map_upload_queue)} harita dosyasi R2'ye yukleniyor...", flush=True)
         upload_files_parallel(map_upload_queue, max_workers=12)
 
-        print("[GFS 0.25°] TR ilceleri + EU sehirleri R2'ye yukleniyor...", flush=True)
+        print("[GFS 0.25°] TR ilceleri + EU sehirleri + run arsivi R2'ye yukleniyor...", flush=True)
         station_meta = upload_station_outputs(
             model="gfs_025",
             run_iso=run_iso,
@@ -416,7 +438,7 @@ def main():
 
     sorted_map_steps = sorted(MAP_STEPS)
     manifest = {
-        "schemaVersion": "1.0",
+        "schemaVersion": "1.1",
         "model": "gfs_025",
         "label": "NOAA GFS 0.25° (~25 km)",
         "runIso": run_iso,
@@ -428,13 +450,13 @@ def main():
             for k, v in DOMAINS.items()
         },
         "stepsHours": sorted_map_steps,
-        "layers": build_manifest_layers(sorted_map_steps),
+        "layers": build_manifest_layers(sorted_map_steps, rendered_layers),
         "pathTemplate": f"v1/maps/gfs_025/{run_id}/{{domain}}/{{layer}}_f{{step3}}.{{ext}}",
         "stations": {**station_meta, "stepsHours": STATION_STEPS},
         "attribution": "NOAA GFS Open Data (Public Domain) & GeoNames (CC BY 4.0)",
     }
     upload_json("v1/manifests/gfs_025.json", manifest, max_age=300)
-    print(f"[GFS 0.25°] TAMAMLANDI! (+384h, {station_meta['stationCount']} nokta)", flush=True)
+    print(f"[GFS 0.25°] TAMAMLANDI! (+384h, {len(rendered_layers)} katman, {station_meta['stationCount']} nokta)", flush=True)
 
 
 if __name__ == "__main__":
