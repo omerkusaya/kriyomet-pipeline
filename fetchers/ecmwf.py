@@ -26,13 +26,14 @@ from core.stations import (
 )
 
 MIRRORS = [
-    ("gcs", "[https://storage.googleapis.com/ecmwf-open-data](https://storage.googleapis.com/ecmwf-open-data)"),
-    ("cloudfront", "[https://d2zvc0wgha4k2l.cloudfront.net](https://d2zvc0wgha4k2l.cloudfront.net)"),
-    ("ecmwf", "[https://data.ecmwf.int/ecpds/home/opendata](https://data.ecmwf.int/ecpds/home/opendata)"),
+    ("gcs", "https://storage.googleapis.com/ecmwf-open-data"),
+    ("aws", "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com"),
+    ("ecmwf", "https://data.ecmwf.int/forecasts"),
+    ("cloudfront", "https://d2zvc0wgha4k2l.cloudfront.net"),
 ]
 
 R2_PUBLIC_BASE = os.environ.get(
-    "R2_PUBLIC_URL", "[https://pub-ac6e8578a37544c58b85caf95c2f568a.r2.dev](https://pub-ac6e8578a37544c58b85caf95c2f568a.r2.dev)"
+    "R2_PUBLIC_URL", "https://pub-ac6e8578a37544c58b85caf95c2f568a.r2.dev"
 ).rstrip("/")
 
 DOMAINS = {
@@ -74,6 +75,21 @@ def _rel_path(run_dt: datetime, step: int, resol: str, kind: str, ext: str) -> s
     return f"{ymd}/{hh}z/ifs/0p25/oper/{ymd}{hh}0000-{step}h-oper-fc.{ext}"
 
 
+def _probe_url(sess: requests.Session, url: str) -> tuple[bool, str]:
+    try:
+        r = sess.head(url, timeout=15, allow_redirects=True)
+        if r.status_code == 200:
+            return True, "200"
+        if r.status_code in (403, 405, 501):
+            r2 = sess.get(url, headers={"Range": "bytes=0-0"}, timeout=15, allow_redirects=True)
+            if r2.status_code in (200, 206):
+                return True, str(r2.status_code)
+            return False, f"HEAD {r.status_code} / GET {r2.status_code}"
+        return False, f"HTTP {r.status_code}"
+    except requests.RequestException as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+
+
 def _http_get_with_fallback(mirrors: list[tuple[str, str]], rel_path: str, headers: dict | None = None) -> tuple[bytes, int]:
     sess = _get_session()
     last_err = None
@@ -81,7 +97,7 @@ def _http_get_with_fallback(mirrors: list[tuple[str, str]], rel_path: str, heade
         url = f"{base}/{rel_path}"
         for attempt in range(4):
             try:
-                resp = sess.get(url, headers=headers, timeout=45)
+                resp = sess.get(url, headers=headers, timeout=45, allow_redirects=True)
                 if resp.status_code in (200, 206):
                     return resp.content, resp.status_code
                 if resp.status_code in (429, 500, 502, 503, 504):
@@ -112,6 +128,7 @@ def detect_latest_completed_run() -> tuple[list[tuple[str, str]], datetime, int,
     candidates = [latest_candidate - timedelta(hours=6 * i) for i in range(12)]
 
     sess = _get_session()
+    sample_errors: dict[str, str] = {}
     for run_dt in candidates:
         max_step = 360 if run_dt.hour in (0, 12) else 144
         for resol in ("0p1", "0p25"):
@@ -119,18 +136,21 @@ def detect_latest_completed_run() -> tuple[list[tuple[str, str]], datetime, int,
             rel = _rel_path(run_dt, max_step, resol, probe_kind, "index")
             for name, base in MIRRORS:
                 url = f"{base}/{rel}"
-                try:
-                    r = sess.head(url, timeout=15)
-                    if r.status_code == 200:
-                        ordered = [(name, base)] + [m for m in MIRRORS if m[0] != name]
-                        res_tag = "0.1°" if resol == "0p1" else "0.25°"
-                        print(
-                            f"[ECMWF {res_tag}] Kaynak: {name} | Run: {run_dt.strftime('%Y-%m-%d %H:%M UTC')} (+{max_step}h)",
-                            flush=True,
-                        )
-                        return ordered, run_dt, max_step, resol
-                except requests.RequestException:
-                    continue
+                ok, info = _probe_url(sess, url)
+                if ok:
+                    ordered = [(name, base)] + [m for m in MIRRORS if m[0] != name]
+                    res_tag = "0.1°" if resol == "0p1" else "0.25°"
+                    print(
+                        f"[ECMWF {res_tag}] Kaynak: {name} | Run: {run_dt.strftime('%Y-%m-%d %H:%M UTC')} (+{max_step}h)",
+                        flush=True,
+                    )
+                    return ordered, run_dt, max_step, resol
+                if name not in sample_errors:
+                    sample_errors[name] = f"{info} ({url})"
+
+    print(f"[ECMWF] Sistem UTC: {now.strftime('%Y-%m-%d %H:%M:%SZ')} | Aday sayisi: {len(candidates)}", flush=True)
+    for m_name, err_msg in sample_errors.items():
+        print(f"[ECMWF]   Ayna '{m_name}' ornek hata: {err_msg}", flush=True)
     raise RuntimeError("ECMWF (0.1° / 0.25°) tamamlanmis run bulunamadi.")
 
 
