@@ -31,6 +31,10 @@ MIRRORS = [
     ("ecmwf", "https://data.ecmwf.int/ecpds/home/opendata"),
 ]
 
+R2_PUBLIC_BASE = os.environ.get(
+    "R2_PUBLIC_URL", "https://pub-ac6e8578a37544c58b85caf95c2f568a.r2.dev"
+).rstrip("/")
+
 DOMAINS = {
     "tr": {"bbox": [25.0, 35.0, 46.0, 43.0], "width": 1050, "height": 520},
     "eu": {"bbox": [-12.0, 32.0, 48.0, 66.0], "width": 1200, "height": 960},
@@ -57,15 +61,17 @@ _THREAD_LOCAL = threading.local()
 def _get_session() -> requests.Session:
     if not hasattr(_THREAD_LOCAL, "session"):
         s = requests.Session()
-        s.headers.update({"User-Agent": "Kriyomet-Pipeline/2.3 (CC-BY-4.0 ECMWF Open Data)"})
+        s.headers.update({"User-Agent": "Kriyomet-Pipeline/2.4 (CC-BY-4.0 ECMWF Open Data)"})
         _THREAD_LOCAL.session = s
     return _THREAD_LOCAL.session
 
 
-def _rel_path(run_dt: datetime, step: int, kind: str, ext: str) -> str:
+def _rel_path(run_dt: datetime, step: int, resol: str, kind: str, ext: str) -> str:
     ymd = run_dt.strftime("%Y%m%d")
     hh = f"{run_dt.hour:02d}"
-    return f"{ymd}/{hh}z/ifs/0p1/oper/{ymd}{hh}0000-{step}h-oper-fc-{kind}.{ext}"
+    if resol == "0p1":
+        return f"{ymd}/{hh}z/ifs/0p1/oper/{ymd}{hh}0000-{step}h-oper-fc-{kind}.{ext}"
+    return f"{ymd}/{hh}z/ifs/0p25/oper/{ymd}{hh}0000-{step}h-oper-fc.{ext}"
 
 
 def _http_get_with_fallback(mirrors: list[tuple[str, str]], rel_path: str, headers: dict | None = None) -> tuple[bytes, int]:
@@ -89,51 +95,60 @@ def _http_get_with_fallback(mirrors: list[tuple[str, str]], rel_path: str, heade
     raise RuntimeError(f"Indirme basarisiz ({rel_path}): {last_err}")
 
 
-def detect_latest_completed_run() -> tuple[list[tuple[str, str]], datetime, int]:
+def _get_current_manifest() -> dict:
+    try:
+        r = _get_session().get(f"{R2_PUBLIC_BASE}/v1/manifests/ecmwf_01.json", timeout=10)
+        if r.status_code == 200:
+            return r.json()
+    except Exception:
+        pass
+    return {}
+
+
+def detect_latest_completed_run() -> tuple[list[tuple[str, str]], datetime, int, str]:
     now = datetime.now(timezone.utc)
     base_hour = (now.hour // 6) * 6
     latest_candidate = now.replace(hour=base_hour, minute=0, second=0, microsecond=0)
     candidates = [latest_candidate - timedelta(hours=6 * i) for i in range(12)]
 
     sess = _get_session()
-    for name, base in MIRRORS:
-        for run_dt in candidates:
-            max_step = 360 if run_dt.hour in (0, 12) else 144
-            url = f"{base}/{_rel_path(run_dt, max_step, 'pl', 'index')}"
-            try:
-                r = sess.head(url, timeout=15)
-                if r.status_code == 200:
-                    ordered = [(name, base)] + [m for m in MIRRORS if m[0] != name]
-                    print(
-                        f"[ECMWF 0.1°] Kaynak: {name} | Run: {run_dt.strftime('%Y-%m-%d %H:%M UTC')} (+{max_step}h)",
-                        flush=True,
-                    )
-                    return ordered, run_dt, max_step
-            except requests.RequestException:
-                continue
-    raise RuntimeError("ECMWF 0.1° tamamlanmis run bulunamadi.")
+    for run_dt in candidates:
+        max_step = 360 if run_dt.hour in (0, 12) else 144
+        for resol in ("0p1", "0p25"):
+            probe_kind = "pl" if resol == "0p1" else "all"
+            rel = _rel_path(run_dt, max_step, resol, probe_kind, "index")
+            for name, base in MIRRORS:
+                url = f"{base}/{rel}"
+                try:
+                    r = sess.head(url, timeout=15)
+                    if r.status_code == 200:
+                        ordered = [(name, base)] + [m for m in MIRRORS if m[0] != name]
+                        res_tag = "0.1°" if resol == "0p1" else "0.25°"
+                        print(
+                            f"[ECMWF {res_tag}] Kaynak: {name} | Run: {run_dt.strftime('%Y-%m-%d %H:%M UTC')} (+{max_step}h)",
+                            flush=True,
+                        )
+                        return ordered, run_dt, max_step, resol
+                except requests.RequestException:
+                    continue
+    raise RuntimeError("ECMWF (0.1° / 0.25°) tamamlanmis run bulunamadi.")
 
 
-def _fetch_selected_messages(
+def _fetch_messages_from_index(
     mirrors: list[tuple[str, str]],
-    run_dt: datetime,
-    step: int,
-    kind: str,
-    want_params: set[str],
-    want_levels: set[str] | None = None,
+    idx_rel: str,
+    grib_rel: str,
+    matcher,
 ) -> list[bytes]:
-    idx_bytes, _ = _http_get_with_fallback(mirrors, _rel_path(run_dt, step, kind, "index"))
+    idx_bytes, _ = _http_get_with_fallback(mirrors, idx_rel)
     records = []
     for line in idx_bytes.decode("utf-8").splitlines():
         line = line.strip()
         if not line:
             continue
         rec = json.loads(line)
-        if rec.get("param") not in want_params:
-            continue
-        if want_levels is not None and str(rec.get("levelist", "")) not in want_levels:
-            continue
-        records.append((int(rec["_offset"]), int(rec["_length"])))
+        if matcher(rec):
+            records.append((int(rec["_offset"]), int(rec["_length"])))
 
     if not records:
         return []
@@ -149,7 +164,6 @@ def _fetch_selected_messages(
         else:
             spans.append((off, end, [(off, length)]))
 
-    grib_rel = _rel_path(run_dt, step, kind, "grib2")
     messages: list[bytes] = []
     for s_start, s_end, items in spans:
         buf, status = _http_get_with_fallback(
@@ -215,11 +229,41 @@ def _decode_messages_cropped(messages: list[bytes]) -> tuple[np.ndarray, np.ndar
     return lats_crop, lons_crop, fields
 
 
-def fetch_step(mirrors: list[tuple[str, str]], run_dt: datetime, step: int):
+def fetch_step(mirrors: list[tuple[str, str]], run_dt: datetime, step: int, resol: str):
     sfc_params = SFC_INSTANT | ({"z", "skt"} if step == 0 else SFC_ACCUM)
-    sfc_msgs = _fetch_selected_messages(mirrors, run_dt, step, "sfc", sfc_params)
-    pl_msgs = _fetch_selected_messages(mirrors, run_dt, step, "pl", PL_PARAMS, PL_LEVELS_STR)
-    lats, lons, fields = _decode_messages_cropped(sfc_msgs + pl_msgs)
+
+    if resol == "0p1":
+        sfc_msgs = _fetch_messages_from_index(
+            mirrors,
+            _rel_path(run_dt, step, "0p1", "sfc", "index"),
+            _rel_path(run_dt, step, "0p1", "sfc", "grib2"),
+            lambda rec: rec.get("param") in sfc_params and rec.get("levtype") != "sol",
+        )
+        pl_msgs = _fetch_messages_from_index(
+            mirrors,
+            _rel_path(run_dt, step, "0p1", "pl", "index"),
+            _rel_path(run_dt, step, "0p1", "pl", "grib2"),
+            lambda rec: rec.get("param") in PL_PARAMS and str(rec.get("levelist", "")) in PL_LEVELS_STR,
+        )
+        all_msgs = sfc_msgs + pl_msgs
+    else:
+        def _match_0p25(rec: dict) -> bool:
+            lt = rec.get("levtype", "")
+            p = rec.get("param")
+            if lt == "pl":
+                return p in PL_PARAMS and str(rec.get("levelist", "")) in PL_LEVELS_STR
+            if lt == "sol":
+                return False
+            return p in sfc_params
+
+        all_msgs = _fetch_messages_from_index(
+            mirrors,
+            _rel_path(run_dt, step, "0p25", "all", "index"),
+            _rel_path(run_dt, step, "0p25", "all", "grib2"),
+            _match_0p25,
+        )
+
+    lats, lons, fields = _decode_messages_cropped(all_msgs)
     return step, lats, lons, fields
 
 
@@ -237,9 +281,30 @@ def compute_rh_percent(t_c: np.ndarray, td_c: np.ndarray) -> np.ndarray:
 
 
 def main():
-    mirrors, run_dt, max_step = detect_latest_completed_run()
+    mirrors, run_dt, max_step, resol = detect_latest_completed_run()
     run_iso = run_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     run_id = run_dt.strftime("%Y%m%d_%Hz")
+    res_tag = "0.1°" if resol == "0p1" else "0.25°"
+    res_label = "ECMWF IFS 0.1° (~9 km)" if resol == "0p1" else "ECMWF IFS 0.25° (~25 km)"
+    map_run_dir = run_id if resol == "0p1" else f"{run_id}_025"
+
+    prev_manifest = _get_current_manifest()
+    prev_run_iso = prev_manifest.get("runIso", "")
+    prev_resol = prev_manifest.get("resolution") or ("0p25" if "0.25" in prev_manifest.get("label", "") else "0p1")
+    prev_layers = prev_manifest.get("layers", {}) or {}
+    force_run = os.environ.get("FORCE_RUN", "").strip().lower() in ("1", "true", "yes")
+
+    if not force_run and prev_run_iso:
+        if run_iso < prev_run_iso:
+            print(f"[ECMWF {res_tag}] R2'de daha yeni run ({prev_run_iso}) zaten mevcut; atlandi.", flush=True)
+            return
+        if run_iso == prev_run_iso:
+            if prev_resol == "0p1" and resol == "0p25":
+                print(f"[ECMWF {res_tag}] {run_iso} zaten 0.1° olarak yayinda; geriye dusulmedi.", flush=True)
+                return
+            if prev_resol == resol and "precip_rate" in prev_layers:
+                print(f"[ECMWF {res_tag}] {run_iso} ({resol}) zaten guncel; tekrar islenmedi.", flush=True)
+                return
 
     station_steps = list(range(0, 145, 3)) + list(range(150, 361, 6)) if max_step == 360 else list(range(0, 145, 3))
     map_steps = {h for h in ALL_MAP_STEPS if h <= max_step}
@@ -247,7 +312,7 @@ def main():
     stations = build_station_catalog()
     n_st = len(stations)
     n_steps = len(station_steps)
-    print(f"[ECMWF 0.1°] Katalog: {n_st} konum | {n_steps} istasyon adimi | {len(map_steps)} harita adimi", flush=True)
+    print(f"[ECMWF {res_tag}] Katalog: {n_st} konum | {n_steps} istasyon adimi | {len(map_steps)} harita adimi", flush=True)
 
     series_by_var = {v: np.full((n_steps, n_st), np.nan, dtype=np.float32) for v in STATION_VAR_NAMES}
     model_elev_m = np.full(n_st, np.nan, dtype=np.float32)
@@ -269,7 +334,7 @@ def main():
         for start in range(0, n_steps, batch_size):
             batch_indices = list(range(start, min(start + batch_size, n_steps)))
             with ThreadPoolExecutor(max_workers=batch_size) as pool:
-                futs = [pool.submit(fetch_step, mirrors, run_dt, station_steps[i]) for i in batch_indices]
+                futs = [pool.submit(fetch_step, mirrors, run_dt, station_steps[i], resol) for i in batch_indices]
                 results = [f.result() for f in futs]
 
             for step_idx, (step, lats, lons, fields) in zip(batch_indices, results):
@@ -279,7 +344,7 @@ def main():
                         for name, cfg in DOMAINS.items()
                     }
                     sampler = RegularGridStationSampler(lats, lons, stations)
-                    print(f"[ECMWF 0.1°] Kirpilmis izgaralar hazir: {len(lats)}x{len(lons)}", flush=True)
+                    print(f"[ECMWF {res_tag}] Kirpilmis izgaralar hazir: {len(lats)}x{len(lons)}", flush=True)
 
                 if step == 0:
                     z_sfc, _ = _get_field(fields, ["z", "orog"], level=0)
@@ -311,7 +376,7 @@ def main():
                                 "v1/marine/sst.json",
                                 {
                                     "schemaVersion": "1.0",
-                                    "source": "ECMWF IFS 0.1° (skt)",
+                                    "source": f"ECMWF IFS {res_tag} (skt)",
                                     "runIso": run_iso,
                                     "updatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                                     "seas": seas_out,
@@ -422,7 +487,7 @@ def main():
                         [(gh_lv.get(925), t_lv.get(925)), (gh_lv.get(850), t_lv.get(850)), (gh_lv.get(700), t_lv.get(700)), (gh_lv.get(500), t_lv.get(500))],
                     )
                     render_step_maps(
-                        "ecmwf_01", run_id, step, regridders,
+                        "ecmwf_01", map_run_dir, step, regridders,
                         {
                             "t850": t_lv.get(850),
                             "t500": t_lv.get(500),
@@ -446,12 +511,12 @@ def main():
                         del tp_cum_cache[old_k]
                         snow_cum_cache.pop(old_k, None)
 
-            print(f"[ECMWF 0.1°] Adim +{station_steps[batch_indices[-1]]:03d}h tamamlandi.", flush=True)
+            print(f"[ECMWF {res_tag}] Adim +{station_steps[batch_indices[-1]]:03d}h tamamlandi.", flush=True)
 
-        print(f"[ECMWF 0.1°] {len(map_upload_queue)} harita dosyasi R2'ye yukleniyor...", flush=True)
+        print(f"[ECMWF {res_tag}] {len(map_upload_queue)} harita dosyasi R2'ye yukleniyor...", flush=True)
         upload_files_parallel(map_upload_queue, max_workers=12)
 
-        print("[ECMWF 0.1°] TR ilceleri + EU sehirleri + run arsivi R2'ye yukleniyor...", flush=True)
+        print(f"[ECMWF {res_tag}] TR ilceleri + EU sehirleri + run arsivi R2'ye yukleniyor...", flush=True)
         station_meta = upload_station_outputs(
             model="ecmwf_01",
             run_iso=run_iso,
@@ -467,7 +532,8 @@ def main():
     manifest = {
         "schemaVersion": "1.1",
         "model": "ecmwf_01",
-        "label": "ECMWF IFS 0.1° (~9 km)",
+        "label": res_label,
+        "resolution": resol,
         "runIso": run_iso,
         "runId": run_id,
         "maxStepHours": max_step,
@@ -478,12 +544,12 @@ def main():
         },
         "stepsHours": sorted_map_steps,
         "layers": build_manifest_layers(sorted_map_steps, rendered_layers),
-        "pathTemplate": f"v1/maps/ecmwf_01/{run_id}/{{domain}}/{{layer}}_f{{step3}}.{{ext}}",
+        "pathTemplate": f"v1/maps/ecmwf_01/{map_run_dir}/{{domain}}/{{layer}}_f{{step3}}.{{ext}}",
         "stations": {**station_meta, "stepsHours": station_steps},
         "attribution": "ECMWF Open Data (CC BY 4.0) & GeoNames (CC BY 4.0)",
     }
     upload_json("v1/manifests/ecmwf_01.json", manifest, max_age=300)
-    print(f"[ECMWF 0.1°] TAMAMLANDI! (+{max_step}h, {len(rendered_layers)} katman, {station_meta['stationCount']} nokta)", flush=True)
+    print(f"[ECMWF {res_tag}] TAMAMLANDI! (+{max_step}h, {len(rendered_layers)} katman, {station_meta['stationCount']} nokta)", flush=True)
 
 
 if __name__ == "__main__":
