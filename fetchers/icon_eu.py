@@ -236,15 +236,17 @@ def main():
                 if h == 0:
                     tp_cum = np.zeros_like(t2m_c)
                     step_prec = np.zeros_like(t2m_c)
+                    precip_rate = np.zeros_like(t2m_c)
                     swrad = np.zeros_like(t2m_c)
                 else:
                     tp_cum = np.maximum(0.0, fields["precip"])
                     step_prec = np.maximum(0.0, tp_cum - prev_tp)
+                    dt_h = max(1, h - prev_step)
+                    precip_rate = (step_prec / float(dt_h)).astype(np.float32)
                     snow_cum = snow_cum + compute_snow_step_cm(
                         step_prec, t2m_c, rh2m, w10_kmh, [t_lv.get(925), t_lv.get(850), t_lv.get(700), t_lv.get(500)]
                     )
                     if "swrad" in fields:
-                        dt_h = max(1, h - prev_step)
                         swrad = np.maximum(0.0, (h * fields["swrad"] - prev_step * prev_asob) / dt_h)
                         prev_asob = fields["swrad"]
                     else:
@@ -302,6 +304,7 @@ def main():
                             "tcc": tcc_pct,
                             "rh850": rh_lv.get(850),
                             "snow_level": snow_lvl,
+                            "precip_rate": precip_rate,
                             "precip_24h": precip_24h,
                             "snow_24h": snow_24h,
                             "mslp": mslp_hpa,
