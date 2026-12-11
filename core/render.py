@@ -8,6 +8,20 @@ from scipy.ndimage import gaussian_filter, maximum_filter, minimum_filter, unifo
 import contourpy
 
 PALETTES = {
+    "precip_rate": [
+        (0.0,    0,   0,   0,   0),
+        (0.08,   0,   0,   0,   0),
+        (0.2,  165, 215, 165, 160),
+        (0.8,   70, 175,  75, 195),
+        (2.0,   20, 130,  50, 215),
+        (4.0,   50, 160, 235, 225),
+        (8.0,   20,  85, 235, 235),
+        (14.0, 250, 215,  30, 240),
+        (22.0, 245, 120,  15, 245),
+        (35.0, 215,  25,  25, 250),
+        (55.0, 150,  15, 165, 255),
+        (80.0, 235, 140, 245, 255),
+    ],
     "precip_24h": [
         (0.0,   0,   0,   0,   0),
         (0.2,   0,   0,   0,   0),
@@ -153,6 +167,7 @@ LAYER_META = {
     "tcc": ("webp", "%", False),
     "rh850": ("webp", "%", False),
     "snow_level": ("webp", "m", False),
+    "precip_rate": ("webp", "mm/sa", False),
     "precip_24h": ("webp", "mm", True),
     "snow_24h": ("webp", "cm", True),
     "mslp": ("geojson", "hPa", False),
@@ -341,7 +356,7 @@ def _detect_pressure_centers(
     low_max: float = 1012.0,
     min_prom: float = 1.1,
 ) -> list[dict]:
-    """MSLP (hPa) veya Z500 (dam) alanında yerel Yüksek (Y/H) ve Alçak (A/L) merkezlerini çıkarır."""
+    """MSLP (hPa) alanında yerel Yüksek (Y/H) ve Alçak (A/L) merkezlerini çıkarır."""
     h, w = z.shape
     if h < 15 or w < 15:
         return []
@@ -451,10 +466,12 @@ def export_contours_geojson(
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump({"type": "FeatureCollection", "features": features}, f, separators=(",", ":"))
 
+
 def export_isobars_geojson(
     mslp_hpa: np.ndarray, lons: np.ndarray, lats: np.ndarray, out_path: str, step_hpa: int = 4
 ) -> None:
     export_contours_geojson(mslp_hpa, lons, lats, out_path, step=step_hpa, prop_name="hpa", detect_centers=True)
+
 
 def render_step_maps(
     model_key: str,
@@ -469,7 +486,7 @@ def render_step_maps(
     webp_layers = (
         "t850", "t500", "z500_fill", "t2m",
         "wind10m", "jet300", "cape", "tcc", "rh850",
-        "snow_level", "precip_24h", "snow_24h",
+        "snow_level", "precip_rate", "precip_24h", "snow_24h",
     )
     for dom_name, reg in regridders.items():
         prefix = f"v1/maps/{model_key}/{run_id}/{dom_name}"
@@ -501,12 +518,12 @@ def render_step_maps(
             out_p = os.path.join(tmpdir, f"{dom_name}_z500_f{step:03d}.geojson")
             export_contours_geojson(
                 reg.apply(z500_dam), reg.lons, reg.lats, out_p,
-                step=4, prop_name="dam", detect_centers=True,
-                high_min=560.0, low_max=556.0, min_prom=2.0,
+                step=4, prop_name="dam", detect_centers=False,
             )
             upload_queue.append((out_p, f"{prefix}/z500_f{step:03d}.geojson", "application/geo+json", 21600))
             if rendered_layers is not None:
                 rendered_layers.add("z500")
+
 
 def build_manifest_layers(sorted_map_steps: list[int], available_layers: set[str] | None = None) -> dict:
     steps_24h = [h for h in sorted_map_steps if h >= 24]
