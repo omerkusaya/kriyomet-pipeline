@@ -52,7 +52,7 @@ ALL_WINDOWS_025 = [
 ]
 
 SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": "Kriyomet-Pipeline/2.3 (Meteo-France Open Data)"})
+SESSION.headers.update({"User-Agent": "Kriyomet-Pipeline/2.5 (Meteo-France Open Data)"})
 
 
 def _pkg_url(base: str, run_iso: str, res_code: str, pkg: str, win: str) -> str:
@@ -479,10 +479,12 @@ def main():
                 render_step_maps(
                     "arpege", run_id, step, regridders,
                     {
+                        "t925": t_lv.get(925),
                         "t850": t_lv.get(850),
                         "t500": t_lv.get(500),
                         "z500_fill": gh_lv[500] / 10.0 if 500 in gh_lv else None,
                         "t2m": t2m_c,
+                        "rh2m": rh2m,
                         "wind10m": w10_kmh,
                         "jet300": w_lv.get(300),
                         "cape": cape_val,
