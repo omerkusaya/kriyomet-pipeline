@@ -26,9 +26,9 @@ from core.stations import (
 )
 
 MIRRORS = [
-    ("gcs", "[https://storage.googleapis.com/global-forecast-system](https://storage.googleapis.com/global-forecast-system)"),
-    ("aws", "[https://noaa-gfs-bdp-pds.s3.amazonaws.com](https://noaa-gfs-bdp-pds.s3.amazonaws.com)"),
-    ("nomads", "[https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod](https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod)"),
+    ("gcs", "https://storage.googleapis.com/global-forecast-system"),
+    ("aws", "https://noaa-gfs-bdp-pds.s3.amazonaws.com"),
+    ("nomads", "https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod"),
 ]
 
 DOMAINS = {
@@ -66,6 +66,21 @@ def _rel_path(run_dt: datetime, step: int, idx: bool = False) -> str:
     return f"gfs.{ymd}/{hh}/atmos/gfs.t{hh}z.pgrb2.0p25.f{step:03d}{suffix}"
 
 
+def _probe_url(sess: requests.Session, url: str) -> tuple[bool, str]:
+    try:
+        r = sess.head(url, timeout=15, allow_redirects=True)
+        if r.status_code == 200:
+            return True, "200"
+        if r.status_code in (403, 405, 501):
+            r2 = sess.get(url, headers={"Range": "bytes=0-0"}, timeout=15, allow_redirects=True)
+            if r2.status_code in (200, 206):
+                return True, str(r2.status_code)
+            return False, f"HEAD {r.status_code} / GET {r2.status_code}"
+        return False, f"HTTP {r.status_code}"
+    except requests.RequestException as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+
+
 def _http_get_with_fallback(mirrors: list[tuple[str, str]], rel_path: str, headers: dict | None = None) -> tuple[bytes, int]:
     sess = _get_session()
     last_err = None
@@ -73,7 +88,7 @@ def _http_get_with_fallback(mirrors: list[tuple[str, str]], rel_path: str, heade
         url = f"{base}/{rel_path}"
         for attempt in range(4):
             try:
-                resp = sess.get(url, headers=headers, timeout=45)
+                resp = sess.get(url, headers=headers, timeout=45, allow_redirects=True)
                 if resp.status_code in (200, 206):
                     return resp.content, resp.status_code
                 if resp.status_code in (429, 500, 502, 503, 504):
@@ -94,17 +109,21 @@ def detect_latest_completed_run() -> tuple[list[tuple[str, str]], datetime]:
     candidates = [latest_candidate - timedelta(hours=6 * i) for i in range(8)]
 
     sess = _get_session()
+    sample_errors: dict[str, str] = {}
     for name, base in MIRRORS:
         for run_dt in candidates:
             url = f"{base}/{_rel_path(run_dt, 384, idx=True)}"
-            try:
-                r = sess.head(url, timeout=15)
-                if r.status_code == 200:
-                    ordered = [(name, base)] + [m for m in MIRRORS if m[0] != name]
-                    print(f"[GFS 0.25°] Kaynak: {name} | Run: {run_dt.strftime('%Y-%m-%d %H:%M UTC')} (+384h)", flush=True)
-                    return ordered, run_dt
-            except requests.RequestException:
-                continue
+            ok, info = _probe_url(sess, url)
+            if ok:
+                ordered = [(name, base)] + [m for m in MIRRORS if m[0] != name]
+                print(f"[GFS 0.25°] Kaynak: {name} | Run: {run_dt.strftime('%Y-%m-%d %H:%M UTC')} (+384h)", flush=True)
+                return ordered, run_dt
+            if name not in sample_errors:
+                sample_errors[name] = f"{info} ({url})"
+
+    print(f"[GFS 0.25°] Sistem UTC: {now.strftime('%Y-%m-%d %H:%M:%SZ')} | Aday sayisi: {len(candidates)}", flush=True)
+    for m_name, err_msg in sample_errors.items():
+        print(f"[GFS 0.25°]   Ayna '{m_name}' ornek hata: {err_msg}", flush=True)
     raise RuntimeError("GFS 0.25° (+384h) tamamlanmis run bulunamadi.")
 
 
