@@ -43,9 +43,9 @@ _THREAD_LOCAL = threading.local()
 
 VAR_PATTERNS = {
     "t2m": [r"^AirTemp_AGL-2m$", r"^TMP_TGL_2$"],
-    "td2m": [r"^DewPoint_AGL-2m$", r"^DewPointTemp_AGL-2m$", r"^DPT_TGL_2$"],
+    "td2m": [r"^DewPoint_AGL-2m$", r"^DewPointTemp_AGL-2m$", r"^DewPoint.*_AGL-2m$", r"^DPT_TGL_2$"],
     "rh2m": [r"^RelHum_AGL-2m$", r"^RH_TGL_2$"],
-    "mslp": [r"^Pres_MSL$", r"^PRMSL_MSL_0$", r"^SeaLevel.*$"],
+    "mslp": [r"^Pressure_MSL$", r"^Pres_MSL$", r"^Pres.*_MSL$", r"^SeaLevel.*$", r"^PRMSL_MSL_0$"],
     "u10": [r"^WindU_AGL-10m$", r"^UGRD_TGL_10$"],
     "v10": [r"^WindV_AGL-10m$", r"^VGRD_TGL_10$"],
     "w10": [r"^WindSpeed_AGL-10m$", r"^WIND_TGL_10$"],
@@ -55,14 +55,22 @@ VAR_PATTERNS = {
         r"^WindGust_Sfc$",
         r"^GUST_TGL_10$",
         r"^GUST_SFC_0$",
+        r"^(?!.*Min).*WindGust_.*$",
         r"^WindGust-Max_AGL-10m$",
         r"^WindGust-Max_Sfc$",
+        r"^.*Gust.*_AGL-10m$",
+        r"^.*Gust.*_Sfc$",
+        r"^GUST_.*$",
     ],
     "precip": [
         r"^Precip-Accum_Sfc$",
         r"^TotalPrecip_Sfc$",
-        r"^APCP_SFC_0$",
         r"^Total[-_]?Precip_Sfc$",
+        r"^APCP_SFC_0$",
+        r"^(?!.*(?:Conv|3h|6h|12h|24h)).*Precip[-_]?Accum.*_Sfc$",
+        r"^(?!.*Conv).*Total[-_]?Precip.*_Sfc$",
+        r"^(?!.*Conv).*Precip[-_]?Accum.*_Sfc$",
+        r"^(?!.*Conv).*Precip.*_Sfc$",
     ],
     "tcc": [
         r"^TotalCloudCover_Sfc$",
@@ -94,14 +102,14 @@ EXTRA_3H_KEYS = (
 def _get_session() -> requests.Session:
     if not hasattr(_THREAD_LOCAL, "session"):
         s = requests.Session()
-        s.headers.update({"User-Agent": "Kriyomet-Pipeline/2.3 (ECCC MSC Open Data)"})
+        s.headers.update({"User-Agent": "Kriyomet-Pipeline/2.4 (ECCC MSC Open Data)"})
         _THREAD_LOCAL.session = s
     return _THREAD_LOCAL.session
 
 
-def _http_get(url: str, timeout: int = 45) -> bytes | None:
+def _http_get(url: str, timeout: int = 45, max_attempts: int = 4) -> bytes | None:
     sess = _get_session()
-    for attempt in range(4):
+    for attempt in range(max_attempts):
         try:
             resp = sess.get(url, timeout=timeout)
             if resp.status_code == 200:
@@ -113,12 +121,13 @@ def _http_get(url: str, timeout: int = 45) -> bytes | None:
                 continue
             return None
         except requests.RequestException:
-            time.sleep(2 ** attempt)
+            if attempt + 1 < max_attempts:
+                time.sleep(2 ** attempt)
     return None
 
 
 def _list_grib_files(dir_url: str) -> list[str]:
-    raw = _http_get(dir_url, timeout=30)
+    raw = _http_get(dir_url, timeout=20, max_attempts=2)
     if not raw:
         return []
     return re.findall(r'href="([^"]+\.grib2)"', raw.decode("utf-8", errors="ignore"))
@@ -137,6 +146,7 @@ def detect_latest_completed_run() -> tuple[datetime, str, dict[str, str]]:
 
         files_240 = _list_grib_files(f"{base_dir}/240/")
         if len(files_240) < 10:
+            print(f"[GEM 0.15°] Aday {ymd} {hh}Z atlandi (240/ dosya sayisi: {len(files_240)})", flush=True)
             continue
 
         sample_files = _list_grib_files(f"{base_dir}/006/") + _list_grib_files(f"{base_dir}/000/")
@@ -167,9 +177,20 @@ def detect_latest_completed_run() -> tuple[datetime, str, dict[str, str]]:
                 f"[GEM 0.15°] Run: {run_dt.strftime('%Y-%m-%d %H:%M UTC')} | Alanlar ({len(discovered)}): {sorted(discovered.keys())}",
                 flush=True,
             )
-            for dbg_k in ("precip", "gust10"):
+            for dbg_k in ("mslp", "precip", "gust10"):
                 print(f"[GEM 0.15°]   {dbg_k} -> {discovered.get(dbg_k, 'YOK')}", flush=True)
+            rel_tokens = sorted(
+                t for t in token_to_template
+                if any(w in t.lower() for w in ("precip", "gust", "pres", "msl"))
+            )
+            print(f"[GEM 0.15°]   Mevcut Pres/Precip/Gust tokenleri: {rel_tokens}", flush=True)
             return run_dt, base_dir, discovered
+
+        missing = {"t2m", "mslp", "t850"} - set(discovered.keys())
+        print(
+            f"[GEM 0.15°] Aday {ymd} {hh}Z eksik temel alanlar: {sorted(missing)} | Ornek tokenler: {sorted(token_to_template.keys())[:25]}",
+            flush=True,
+        )
 
     raise RuntimeError("ECCC GEM GDPS 0.15° (+240h) tamamlanmis run bulunamadi.")
 
