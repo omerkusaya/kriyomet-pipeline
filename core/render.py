@@ -8,6 +8,37 @@ from scipy.ndimage import gaussian_filter, maximum_filter, minimum_filter, unifo
 import contourpy
 
 PALETTES = {
+    "precip_rain": [
+        (0.0,    0,   0,   0,   0),
+        (0.08,   0,   0,   0,   0),
+        (0.15, 165, 225, 155, 155),
+        (0.8,   75, 185,  75, 195),
+        (2.5,   25, 135,  45, 215),
+        (6.0,  245, 220,  35, 230),
+        (12.0, 245, 140,  15, 240),
+        (22.0, 220,  35,  25, 248),
+        (35.0, 155,  15,  45, 255),
+        (60.0, 105,  10,  75, 255),
+    ],
+    "precip_mix": [
+        (0.0,    0,   0,   0,   0),
+        (0.08,   0,   0,   0,   0),
+        (0.15, 250, 195, 230, 165),
+        (0.6,  245, 130, 200, 200),
+        (2.0,  225,  60, 165, 225),
+        (5.0,  185,  25, 135, 240),
+        (12.0, 135,  10, 105, 255),
+    ],
+    "precip_snow": [
+        (0.0,    0,   0,   0,   0),
+        (0.05,   0,   0,   0,   0),
+        (0.10, 195, 238, 255, 165),
+        (0.4,  115, 205, 255, 205),
+        (1.2,   45, 145, 248, 225),
+        (3.0,   30,  85, 225, 240),
+        (6.0,   55,  40, 190, 250),
+        (12.0,  95,  25, 165, 255),
+    ],
     "precip_rate": [
         (0.0,    0,   0,   0,   0),
         (0.08,   0,   0,   0,   0),
@@ -333,17 +364,56 @@ def compute_snow_level_m(
     return np.clip(snow_lvl, 0.0, 4500.0).astype(np.float32)
 
 
-def colorize_to_webp(grid: np.ndarray, palette_name: str, out_path: str, quality: int = 86) -> None:
+def _apply_palette(flat: np.ndarray, palette_name: str) -> np.ndarray:
     stops = PALETTES[palette_name]
     vals = np.array([s[0] for s in stops], dtype=np.float32)
     rgba_stops = np.array([s[1:] for s in stops], dtype=np.float32)
 
-    flat = np.nan_to_num(grid.ravel(), nan=vals[0])
-    out = np.empty((flat.size, 4), dtype=np.uint8)
+    safe = np.nan_to_num(flat, nan=vals[0])
+    out = np.empty((safe.size, 4), dtype=np.uint8)
     for ch in range(4):
-        out[:, ch] = np.clip(np.interp(flat, vals, rgba_stops[:, ch]), 0, 255).astype(np.uint8)
+        out[:, ch] = np.clip(np.interp(safe, vals, rgba_stops[:, ch]), 0, 255).astype(np.uint8)
+    return out
 
+
+def colorize_to_webp(grid: np.ndarray, palette_name: str, out_path: str, quality: int = 86) -> None:
+    out = _apply_palette(grid.ravel(), palette_name)
     img = Image.fromarray(out.reshape(grid.shape[0], grid.shape[1], 4), mode="RGBA")
+    img.save(out_path, format="WEBP", quality=quality, method=4)
+
+
+def colorize_precip_phase_to_webp(
+    rate_grid: np.ndarray,
+    t2m_grid: np.ndarray,
+    rh2m_grid: np.ndarray | None,
+    t925_grid: np.ndarray | None,
+    t850_grid: np.ndarray | None,
+    out_path: str,
+    quality: int = 86,
+) -> None:
+    """Anlık yağış şiddetini ıslak hazne (Tw) ve sıcak buruna göre Yağmur / KKY / Kar olarak boyar."""
+    tw = compute_wet_bulb_stull(t2m_grid, rh2m_grid)
+    warm_nose = np.zeros_like(t2m_grid, dtype=bool)
+    if t925_grid is not None:
+        warm_nose |= (~np.isnan(t925_grid)) & (t925_grid > 1.5) & (t2m_grid <= 0.0)
+    if t850_grid is not None:
+        warm_nose |= (~np.isnan(t850_grid)) & (t850_grid > 1.5) & (t2m_grid <= 0.0)
+
+    is_snow = (~warm_nose) & (~np.isnan(tw)) & (tw <= 0.0)
+    is_mix = warm_nose | ((~np.isnan(tw)) & (tw > 0.0) & (tw <= 1.5))
+
+    flat_rate = np.maximum(0.0, np.nan_to_num(rate_grid.ravel(), nan=0.0))
+    out = _apply_palette(flat_rate, "precip_rain")
+
+    mix_mask = is_mix.ravel()
+    if np.any(mix_mask):
+        out[mix_mask] = _apply_palette(flat_rate[mix_mask], "precip_mix")
+
+    snow_mask = is_snow.ravel()
+    if np.any(snow_mask):
+        out[snow_mask] = _apply_palette(flat_rate[snow_mask], "precip_snow")
+
+    img = Image.fromarray(out.reshape(rate_grid.shape[0], rate_grid.shape[1], 4), mode="RGBA")
     img.save(out_path, format="WEBP", quality=quality, method=4)
 
 
@@ -488,15 +558,38 @@ def render_step_maps(
         "wind10m", "jet300", "cape", "tcc", "rh850",
         "snow_level", "precip_rate", "precip_24h", "snow_24h",
     )
+    shared_keys = {"t2m", "t850", "t925", "rh2m"}
+
     for dom_name, reg in regridders.items():
         prefix = f"v1/maps/{model_key}/{run_id}/{dom_name}"
+        cached_reg: dict[str, np.ndarray] = {}
+
+        def _reg_field(key: str) -> np.ndarray | None:
+            if key in cached_reg:
+                return cached_reg[key]
+            raw = fields.get(key)
+            if raw is None:
+                return None
+            val = reg.apply(raw)
+            if key in shared_keys:
+                cached_reg[key] = val
+            return val
 
         for lyr in webp_layers:
-            arr = fields.get(lyr)
-            if arr is None:
+            if fields.get(lyr) is None:
                 continue
             out_p = os.path.join(tmpdir, f"{dom_name}_{lyr}_f{step:03d}.webp")
-            colorize_to_webp(reg.apply(arr), lyr, out_p)
+            if lyr == "precip_rate" and fields.get("t2m") is not None:
+                colorize_precip_phase_to_webp(
+                    _reg_field("precip_rate"),
+                    _reg_field("t2m"),
+                    _reg_field("rh2m"),
+                    _reg_field("t925"),
+                    _reg_field("t850"),
+                    out_p,
+                )
+            else:
+                colorize_to_webp(_reg_field(lyr), lyr, out_p)
             upload_queue.append((out_p, f"{prefix}/{lyr}_f{step:03d}.webp", "image/webp", 21600))
             if rendered_layers is not None:
                 rendered_layers.add(lyr)
@@ -531,9 +624,12 @@ def build_manifest_layers(sorted_map_steps: list[int], available_layers: set[str
     for lyr, (fmt, unit, is_24h) in LAYER_META.items():
         if available_layers is not None and lyr not in available_layers:
             continue
-        out[lyr] = {
+        entry = {
             "format": fmt,
             "unit": unit,
             "steps": steps_24h if is_24h else sorted_map_steps,
         }
+        if lyr == "precip_rate":
+            entry["multiPhase"] = True
+        out[lyr] = entry
     return out
