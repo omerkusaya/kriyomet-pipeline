@@ -283,6 +283,7 @@ def main():
     tp_cum_all: dict[int, np.ndarray] = {}
     snow_cum_cache: dict[int, np.ndarray] = {}
     prev_tp_grid = None
+    prev_step = 0
     snow_cum = None
     rendered_layers: set[str] = set()
     map_upload_queue: list[tuple[str, str, str, int]] = []
@@ -332,6 +333,7 @@ def main():
                 if step == 0:
                     tp_cum = np.zeros_like(t2m_c)
                     step_prec = np.zeros_like(t2m_c)
+                    precip_rate = np.zeros_like(t2m_c)
                     snow_cum = np.zeros_like(t2m_c)
                 else:
                     apcp_key = next((k for k in fields if k.startswith("apcp:")), None)
@@ -350,11 +352,15 @@ def main():
                         tp_cum = prev_tp_grid.copy()
                         step_prec = np.zeros_like(t2m_c)
 
+                    dt_h = max(1, step - prev_step)
+                    precip_rate = (step_prec / float(dt_h)).astype(np.float32)
+
                     snow_cum = snow_cum + compute_snow_step_cm(
                         step_prec, t2m_c, rh2m, w10_kmh, [t_lv.get(925), t_lv.get(850), t_lv.get(700), t_lv.get(500)]
                     )
 
                 prev_tp_grid = tp_cum
+                prev_step = step
                 tp_cum_all[step] = tp_cum.copy()
                 if step in MAP_STEPS:
                     snow_cum_cache[step] = snow_cum.copy()
@@ -408,6 +414,7 @@ def main():
                             "tcc": tcc_pct,
                             "rh850": rh_lv.get(850),
                             "snow_level": snow_lvl,
+                            "precip_rate": precip_rate,
                             "precip_24h": precip_24h,
                             "snow_24h": snow_24h,
                             "mslp": mslp_hpa,
