@@ -364,6 +364,7 @@ def main():
                 if step == 0:
                     tp_cum = np.zeros_like(t2m_c)
                     step_prec = np.zeros_like(t2m_c)
+                    precip_rate = np.zeros_like(t2m_c)
                     snow_cum = np.zeros_like(t2m_c)
                     swrad = np.zeros_like(t2m_c)
                     prev_ssrd_grid = np.zeros_like(t2m_c)
@@ -371,12 +372,14 @@ def main():
                     tp_raw, tp_u = _get_field(fields, ["tp"])
                     tp_cum = tp_raw * 1000.0 if tp_u == "m" else tp_raw
                     step_prec = np.maximum(0.0, tp_cum - prev_tp_grid)
+                    dt_h = max(1, step - prev_step)
+                    precip_rate = (step_prec / float(dt_h)).astype(np.float32)
                     snow_cum = snow_cum + compute_snow_step_cm(
                         step_prec, t2m_c, rh2m, w10_kmh, [t_lv.get(925), t_lv.get(850), t_lv.get(700), t_lv.get(500)]
                     )
 
                     ssrd_raw, _ = _get_field(fields, ["ssrd"])
-                    dt_sec = max(1, (step - prev_step) * 3600)
+                    dt_sec = max(1, dt_h * 3600)
                     swrad = np.maximum(0.0, (ssrd_raw - prev_ssrd_grid) / dt_sec) if ssrd_raw is not None else np.zeros_like(t2m_c)
                     prev_ssrd_grid = ssrd_raw if ssrd_raw is not None else prev_ssrd_grid
 
@@ -431,6 +434,7 @@ def main():
                             "tcc": tcc_pct,
                             "rh850": rh_lv.get(850),
                             "snow_level": snow_lvl,
+                            "precip_rate": precip_rate,
                             "precip_24h": precip_24h,
                             "snow_24h": snow_24h,
                             "mslp": mslp_hpa,
