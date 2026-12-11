@@ -26,9 +26,9 @@ from core.stations import (
 )
 
 MIRRORS = [
-    ("gcs", "https://storage.googleapis.com/global-forecast-system"),
-    ("aws", "https://noaa-gfs-bdp-pds.s3.amazonaws.com"),
-    ("nomads", "https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod"),
+    ("gcs", "[https://storage.googleapis.com/global-forecast-system](https://storage.googleapis.com/global-forecast-system)"),
+    ("aws", "[https://noaa-gfs-bdp-pds.s3.amazonaws.com](https://noaa-gfs-bdp-pds.s3.amazonaws.com)"),
+    ("nomads", "[https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod](https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod)"),
 ]
 
 DOMAINS = {
@@ -54,7 +54,7 @@ _THREAD_LOCAL = threading.local()
 def _get_session() -> requests.Session:
     if not hasattr(_THREAD_LOCAL, "session"):
         s = requests.Session()
-        s.headers.update({"User-Agent": "Kriyomet-Pipeline/2.3 (NOAA GFS Open Data)"})
+        s.headers.update({"User-Agent": "Kriyomet-Pipeline/2.5 (NOAA GFS Open Data)"})
         _THREAD_LOCAL.session = s
     return _THREAD_LOCAL.session
 
@@ -404,10 +404,12 @@ def main():
                     render_step_maps(
                         "gfs_025", run_id, step, regridders,
                         {
+                            "t925": t_lv.get(925),
                             "t850": t_lv.get(850),
                             "t500": t_lv.get(500),
                             "z500_fill": gh_lv[500] / 10.0 if 500 in gh_lv else None,
                             "t2m": t2m_c,
+                            "rh2m": rh2m,
                             "wind10m": w10_kmh,
                             "jet300": w_lv.get(300),
                             "cape": cape_val,
