@@ -43,7 +43,7 @@ _THREAD_LOCAL = threading.local()
 def _get_session() -> requests.Session:
     if not hasattr(_THREAD_LOCAL, "session"):
         s = requests.Session()
-        s.headers.update({"User-Agent": "Kriyomet-Pipeline/2.3 (CC-BY-4.0 DWD Open Data)"})
+        s.headers.update({"User-Agent": "Kriyomet-Pipeline/2.5 (CC-BY-4.0 DWD Open Data)"})
         _THREAD_LOCAL.session = s
     return _THREAD_LOCAL.session
 
@@ -135,7 +135,6 @@ def fetch_step_bundle(run_enc: str, hour: int) -> tuple[int, dict[str, np.ndarra
     for lv in (850, 700):
         tasks[f"rh{lv}"] = (_pressure_url("RELHUM", lv, run_enc, hour), True)
 
-    # Üst atmosfer Skew-T / Hodograf / Jet / CAPE verileri 3 saatlik adımlarda çekilir
     if hour % 3 == 0:
         tasks["cape"] = (_single_url("CAPE_ML", run_enc, hour), True)
         tasks["t300"] = (_pressure_url("T", 300, run_enc, hour), True)
@@ -294,10 +293,12 @@ def main():
                     render_step_maps(
                         "icon_eu", run_id, h, regridders,
                         {
+                            "t925": t_lv.get(925),
                             "t850": t_lv.get(850),
                             "t500": t_lv.get(500),
                             "z500_fill": gh_lv[500] / 10.0 if 500 in gh_lv else None,
                             "t2m": t2m_c,
+                            "rh2m": rh2m,
                             "wind10m": w10_kmh,
                             "jet300": w_lv.get(300),
                             "cape": cape_val,
