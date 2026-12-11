@@ -102,7 +102,7 @@ EXTRA_3H_KEYS = (
 def _get_session() -> requests.Session:
     if not hasattr(_THREAD_LOCAL, "session"):
         s = requests.Session()
-        s.headers.update({"User-Agent": "Kriyomet-Pipeline/2.4 (ECCC MSC Open Data)"})
+        s.headers.update({"User-Agent": "Kriyomet-Pipeline/2.5 (ECCC MSC Open Data)"})
         _THREAD_LOCAL.session = s
     return _THREAD_LOCAL.session
 
@@ -166,7 +166,6 @@ def detect_latest_completed_run() -> tuple[datetime, str, dict[str, str]]:
                     discovered[logical] = token_to_template[hit]
                     break
 
-        # Aynı seviye için u/v varsa gereksiz w/wd çift indirmesini ele
         for lv in ALL_PL_LEVELS:
             if f"u{lv}" in discovered and f"v{lv}" in discovered:
                 discovered.pop(f"w{lv}", None)
@@ -482,10 +481,12 @@ def main():
                     render_step_maps(
                         "gem_015", run_id, step, regridders,
                         {
+                            "t925": t_lv.get(925),
                             "t850": t_lv.get(850),
                             "t500": t_lv.get(500),
                             "z500_fill": gh_lv[500] / 10.0 if 500 in gh_lv else None,
                             "t2m": t2m_c,
+                            "rh2m": rh2m,
                             "wind10m": w10_kmh,
                             "jet300": w_lv.get(300),
                             "cape": cape_val,
