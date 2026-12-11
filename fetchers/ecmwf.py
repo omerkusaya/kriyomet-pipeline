@@ -26,13 +26,13 @@ from core.stations import (
 )
 
 MIRRORS = [
-    ("gcs", "https://storage.googleapis.com/ecmwf-open-data"),
-    ("cloudfront", "https://d2zvc0wgha4k2l.cloudfront.net"),
-    ("ecmwf", "https://data.ecmwf.int/ecpds/home/opendata"),
+    ("gcs", "[https://storage.googleapis.com/ecmwf-open-data](https://storage.googleapis.com/ecmwf-open-data)"),
+    ("cloudfront", "[https://d2zvc0wgha4k2l.cloudfront.net](https://d2zvc0wgha4k2l.cloudfront.net)"),
+    ("ecmwf", "[https://data.ecmwf.int/ecpds/home/opendata](https://data.ecmwf.int/ecpds/home/opendata)"),
 ]
 
 R2_PUBLIC_BASE = os.environ.get(
-    "R2_PUBLIC_URL", "https://pub-ac6e8578a37544c58b85caf95c2f568a.r2.dev"
+    "R2_PUBLIC_URL", "[https://pub-ac6e8578a37544c58b85caf95c2f568a.r2.dev](https://pub-ac6e8578a37544c58b85caf95c2f568a.r2.dev)"
 ).rstrip("/")
 
 DOMAINS = {
@@ -61,7 +61,7 @@ _THREAD_LOCAL = threading.local()
 def _get_session() -> requests.Session:
     if not hasattr(_THREAD_LOCAL, "session"):
         s = requests.Session()
-        s.headers.update({"User-Agent": "Kriyomet-Pipeline/2.4 (CC-BY-4.0 ECMWF Open Data)"})
+        s.headers.update({"User-Agent": "Kriyomet-Pipeline/2.5 (CC-BY-4.0 ECMWF Open Data)"})
         _THREAD_LOCAL.session = s
     return _THREAD_LOCAL.session
 
@@ -302,7 +302,7 @@ def main():
             if prev_resol == "0p1" and resol == "0p25":
                 print(f"[ECMWF {res_tag}] {run_iso} zaten 0.1° olarak yayinda; geriye dusulmedi.", flush=True)
                 return
-            if prev_resol == resol and "precip_rate" in prev_layers:
+            if prev_resol == resol and prev_layers.get("precip_rate", {}).get("multiPhase"):
                 print(f"[ECMWF {res_tag}] {run_iso} ({resol}) zaten guncel; tekrar islenmedi.", flush=True)
                 return
 
@@ -489,10 +489,12 @@ def main():
                     render_step_maps(
                         "ecmwf_01", map_run_dir, step, regridders,
                         {
+                            "t925": t_lv.get(925),
                             "t850": t_lv.get(850),
                             "t500": t_lv.get(500),
                             "z500_fill": gh_lv[500] / 10.0 if 500 in gh_lv else None,
                             "t2m": t2m_c,
+                            "rh2m": rh2m,
                             "wind10m": w10_kmh,
                             "jet300": w_lv.get(300),
                             "cape": cape_val,
