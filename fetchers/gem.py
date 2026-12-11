@@ -43,24 +43,36 @@ _THREAD_LOCAL = threading.local()
 
 VAR_PATTERNS = {
     "t2m": [r"^AirTemp_AGL-2m$", r"^TMP_TGL_2$"],
-    "td2m": [r"^DewPoint.*_AGL-2m$", r"^DPT_TGL_2$"],
+    "td2m": [r"^DewPoint_AGL-2m$", r"^DewPointTemp_AGL-2m$", r"^DPT_TGL_2$"],
     "rh2m": [r"^RelHum_AGL-2m$", r"^RH_TGL_2$"],
-    "mslp": [r"^Pres.*_MSL$", r"^SeaLevel.*$", r"^PRMSL_MSL_0$"],
+    "mslp": [r"^Pres_MSL$", r"^PRMSL_MSL_0$", r"^SeaLevel.*$"],
     "u10": [r"^WindU_AGL-10m$", r"^UGRD_TGL_10$"],
     "v10": [r"^WindV_AGL-10m$", r"^VGRD_TGL_10$"],
     "w10": [r"^WindSpeed_AGL-10m$", r"^WIND_TGL_10$"],
     "wdir10": [r"^WindDir_AGL-10m$", r"^WDIR_TGL_10$"],
-    "gust10": [r"^WindGust.*_AGL-10m$", r"^.*Gust.*_Sfc$", r"^GUST_.*$"],
-    "precip": [
-        r"^Total[-_]?Precip.*_Sfc$",
-        r"^Precip[-_]?Accum.*_Sfc$",
-        r"^Accum[-_]?Precip.*_Sfc$",
-        r"^Precip.*_Sfc$",
-        r"^APCP_SFC_0$",
+    "gust10": [
+        r"^WindGust_AGL-10m$",
+        r"^WindGust_Sfc$",
+        r"^GUST_TGL_10$",
+        r"^GUST_SFC_0$",
+        r"^WindGust-Max_AGL-10m$",
+        r"^WindGust-Max_Sfc$",
     ],
-    "tcc": [r"^TotalCloudCover.*$", r"^CloudCover.*_Sfc$", r"^TCDC_SFC_0$"],
+    "precip": [
+        r"^Precip-Accum_Sfc$",
+        r"^TotalPrecip_Sfc$",
+        r"^APCP_SFC_0$",
+        r"^Total[-_]?Precip_Sfc$",
+    ],
+    "tcc": [
+        r"^TotalCloudCover_Sfc$",
+        r"^TotalCloudCover_EAtm$",
+        r"^TotalCloudCover.*$",
+        r"^CloudCover.*_Sfc$",
+        r"^TCDC_SFC_0$",
+    ],
     "swrad": [r"^DownwardShortWave.*$", r"^Solar.*_Sfc$", r"^DSWRF_SFC_0$"],
-    "cape": [r"^CAPE.*_Sfc$", r"^Conv.*Energy.*$", r"^CAPE_.*$"],
+    "cape": [r"^CAPE_Sfc$", r"^CAPE.*_Sfc$", r"^Conv.*Energy.*$", r"^CAPE_.*$"],
     "orog": [r"^GeopotentialHeight_Sfc$", r"^SurfaceGeo.*$", r"^HGT_SFC_0$"],
 }
 for _lv in ALL_PL_LEVELS:
@@ -155,6 +167,8 @@ def detect_latest_completed_run() -> tuple[datetime, str, dict[str, str]]:
                 f"[GEM 0.15°] Run: {run_dt.strftime('%Y-%m-%d %H:%M UTC')} | Alanlar ({len(discovered)}): {sorted(discovered.keys())}",
                 flush=True,
             )
+            for dbg_k in ("precip", "gust10"):
+                print(f"[GEM 0.15°]   {dbg_k} -> {discovered.get(dbg_k, 'YOK')}", flush=True)
             return run_dt, base_dir, discovered
 
     raise RuntimeError("ECCC GEM GDPS 0.15° (+240h) tamamlanmis run bulunamadi.")
@@ -275,6 +289,7 @@ def main():
     snow_cum = None
     prev_sw_grid = None
     prev_sw_step = 0
+    prev_prec_step = 0
     rendered_layers: set[str] = set()
     map_upload_queue: list[tuple[str, str, str, int]] = []
 
@@ -360,14 +375,19 @@ def main():
 
                 if step == 0:
                     tp_cum = np.zeros_like(prev_tp_grid)
+                    precip_rate = np.zeros_like(prev_tp_grid)
+                    prev_prec_step = 0
                     series_by_var["precip"][step_idx] = 0.0
                     series_by_var["swrad"][step_idx] = 0.0
                 else:
                     if "precip" in fields:
                         p_arr, p_u = fields["precip"]
                         tp_cum = p_arr * 1000.0 if p_u == "m" else p_arr
+                        dt_prec_h = max(1, step - prev_prec_step)
                         step_prec = np.maximum(0.0, tp_cum - prev_tp_grid)
+                        precip_rate = (step_prec / float(dt_prec_h)).astype(np.float32)
                         prev_tp_grid = tp_cum
+                        prev_prec_step = step
                         series_by_var["precip"][step_idx] = sampler.sample(step_prec)
                         if t2m_c is not None:
                             snow_cum = snow_cum + compute_snow_step_cm(
@@ -376,6 +396,7 @@ def main():
                             )
                     else:
                         tp_cum = prev_tp_grid
+                        precip_rate = None
 
                     if "swrad" in fields:
                         sw_arr, sw_u = fields["swrad"]
@@ -401,7 +422,15 @@ def main():
                 if mslp_hpa is not None:
                     series_by_var["mslp"][step_idx] = sampler.sample(mslp_hpa)
                 if "gust10" in fields:
-                    series_by_var["gust10"][step_idx] = sampler.sample(fields["gust10"][0] * 3.6)
+                    g_arr, g_u = fields["gust10"]
+                    g_u_l = g_u.lower()
+                    if "km" in g_u_l:
+                        gust_kmh = g_arr
+                    elif "kt" in g_u_l or "knot" in g_u_l:
+                        gust_kmh = g_arr * 1.852
+                    else:
+                        gust_kmh = g_arr * 3.6
+                    series_by_var["gust10"][step_idx] = sampler.sample(gust_kmh)
                 if tcc_pct is not None:
                     series_by_var["tcc"][step_idx] = sampler.sample(tcc_pct)
                 if cape_val is not None:
@@ -442,6 +471,7 @@ def main():
                             "tcc": tcc_pct,
                             "rh850": rh_lv.get(850),
                             "snow_level": snow_lvl,
+                            "precip_rate": precip_rate,
                             "precip_24h": precip_24h,
                             "snow_24h": snow_24h,
                             "mslp": mslp_hpa,
