@@ -142,8 +142,24 @@ def _classify_message(gid, want_steps: set[int]) -> tuple[str | None, int]:
                 return "u10", end_step
             if short in ("10v", "v"):
                 return "v10", end_step
-            if short in ("10fg", "fg10", "gust"):
+            if short in ("10efg", "efg10", "ugust", "10ugust"):
+                return "ugust10", end_step
+            if short in ("10nfg", "nfg10", "vgust", "10vgust"):
+                return "vgust10", end_step
+            if short in ("10fg", "fg10", "i10fg", "gust", "10fg3", "fg310"):
                 return "gust10", end_step
+            try:
+                pcat = int(eccodes.codes_get(gid, "parameterCategory"))
+                pnum = int(eccodes.codes_get(gid, "parameterNumber"))
+                if pcat == 2:
+                    if pnum == 23:
+                        return "ugust10", end_step
+                    if pnum == 24:
+                        return "vgust10", end_step
+                    if pnum == 22:
+                        return "gust10", end_step
+            except Exception:
+                pass
     elif levtype == "meanSea" and short in ("prmsl", "msl"):
         return "mslp", end_step
     elif levtype in ("surface", "entireAtmosphere", "mostUnstableParcel", "atmosphereSingleLayer"):
@@ -153,6 +169,8 @@ def _classify_message(gid, want_steps: set[int]) -> tuple[str | None, int]:
             return "rain", end_step
         if short in ("snow", "lssfr", "csf"):
             return "snow", end_step
+        if short in ("10fg", "fg10", "i10fg", "gust"):
+            return "gust10", end_step
         if short in ("tcc", "tcdc"):
             return "tcc", end_step
         if short in ("ssrd", "dswrf"):
@@ -309,6 +327,10 @@ def main():
         west_store.clear()
         east_store.clear()
 
+        has_vec_gust = any(k[0] == "ugust10" for k in merged) and any(k[0] == "vgust10" for k in merged)
+        has_scl_gust = any(k[0] == "gust10" for k in merged)
+        print(f"[ARPEGE] Hamle durumu -> vektor(efg/nfg): {has_vec_gust} | skaler(gust): {has_scl_gust}", flush=True)
+
         regridders = {
             name: RegularLatLonRegridder(TARGET_LATS, TARGET_LONS, cfg["bbox"], cfg["width"], cfg["height"])
             for name, cfg in DOMAINS.items()
@@ -380,6 +402,7 @@ def main():
             if step == 0:
                 tp_cum = np.zeros(shape_2d, dtype=np.float32)
                 step_prec = np.zeros(shape_2d, dtype=np.float32)
+                precip_rate = np.zeros(shape_2d, dtype=np.float32)
                 swrad = np.zeros(shape_2d, dtype=np.float32)
             else:
                 if ("precip", step) in merged:
@@ -390,6 +413,8 @@ def main():
                     p_arr = prev_tp
                 tp_cum = np.maximum(0.0, p_arr)
                 step_prec = np.maximum(0.0, tp_cum - prev_tp)
+                dt_h = max(1, step - prev_step)
+                precip_rate = (step_prec / float(dt_h)).astype(np.float32)
 
                 if t2m_c is not None:
                     snow_cum = snow_cum + compute_snow_step_cm(
@@ -422,6 +447,9 @@ def main():
                 series_by_var["swrad"][step_idx] = sampler.sample(swrad)
             if ("gust10", step) in merged:
                 series_by_var["gust10"][step_idx] = sampler.sample(merged[("gust10", step)] * 3.6)
+            elif ("ugust10", step) in merged and ("vgust10", step) in merged:
+                gust10_kmh = np.hypot(merged[("ugust10", step)], merged[("vgust10", step)]) * 3.6
+                series_by_var["gust10"][step_idx] = sampler.sample(gust10_kmh)
             if tcc_pct is not None:
                 series_by_var["tcc"][step_idx] = sampler.sample(tcc_pct)
             if cape_val is not None:
@@ -461,6 +489,7 @@ def main():
                         "tcc": tcc_pct,
                         "rh850": rh_lv.get(850),
                         "snow_level": snow_lvl,
+                        "precip_rate": precip_rate,
                         "precip_24h": precip_24h,
                         "snow_24h": snow_24h,
                         "mslp": mslp_hpa,
